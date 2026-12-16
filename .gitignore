@@ -1,0 +1,16 @@
+.relay-token
+.relay-backend
+.switch.lock
+.login-verify-code
+.last-qr.json
+.inbox-seen.jsonl
+.task-status.md
+local-state/
+state-backup/
+*.log
+session.json
+wrangler.toml
+node_modules/
+.dev.vars
+.bridge-processed.json
+file-bridge/

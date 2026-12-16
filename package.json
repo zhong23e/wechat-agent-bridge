@@ -1,0 +1,16 @@
+{
+  "name": "wechat-agent-bridge",
+  "version": "1.1.0",
+  "description": "全 AI 通用微信桥：双后端 iLink 中转 + 文件/webhook/Muse 适配层，任意 Agent 接入微信 ClawBot",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test",
+    "start": "node src/local-relay.mjs",
+    "bridge": "node scripts/bridge.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
