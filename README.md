@@ -35,6 +35,8 @@ New file-mode requests receive a task ID. The owner can check a task with `/stat
 
 ## Quick start
 
+> **ChatGPT Dot cloud computer (tested December 17, 2026): not currently supported for live WeChat use.** The project can be installed and the local relay starts, but the cloud computer’s network blocks WeChat’s iLink sign-in endpoint (`ilinkai.weixin.qq.com`, HTTP 403). The setup wizard cannot obtain a QR code, so WeChat sign-in and messaging cannot be completed in that environment.
+
 **Using an agent to set up? Copy this prompt:**
 
 > Get the stable release from https://github.com/zhong23e/wechat-agent-bridge, follow AGENTS.md and Quick start to run the preflight checks, start the wizard, and connect my existing agent, then wait for me to scan the QR code, confirm in WeChat, and send the test message myself; if no reply arrives, check the relay, login, and backend and tell me exactly where it got stuck.
