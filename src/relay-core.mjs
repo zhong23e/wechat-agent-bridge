@@ -27,7 +27,7 @@ const BASE_INFO = {
 };
 const INBOX_LIMIT = 200;
 const SEEN_LIMIT = 1000;
-const MAX_MEDIA_ATTACHMENTS = 4;
+export const MAX_MEDIA_ATTACHMENTS = 4;
 const TYPING_TICKET_TTL_MS = 9 * 60 * 1000; // 9 minutes
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 const DEFAULT_POLL_TIMEOUT_MS = 45_000;
@@ -186,6 +186,41 @@ export function createRelay({
   }
   const writeJson = (key, value) => store.put(key, JSON.stringify(value));
   const getSession = () => readJson(KEYS.session, null);
+  const scopeId = /^[a-f0-9]{64}$/;
+  // Authenticate an opaque identity for this exact login; no credential or raw chat ID leaves the relay.
+  const scopeKey = globalThis.crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(relayToken), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
+  );
+  async function scopeSign(...parts) {
+    const signed = await globalThis.crypto.subtle.sign('HMAC', await scopeKey, new TextEncoder().encode(JSON.stringify(parts)));
+    return Array.from(new Uint8Array(signed), b => b.toString(16).padStart(2,'0')).join('');
+  }
+  async function currentFileBinding(session) {
+    if (!session?.bot_token || !session.ilink_bot_id || !session.ilink_user_id) return '';
+    return scopeSign('file-binding', session.ilink_bot_id, session.ilink_user_id, session.bot_token);
+  }
+  async function directFileScope(raw, session, binding) {
+    if (!binding || Number(raw?.message_type) === 2 || typeof raw?.from_user_id !== 'string' || !raw.from_user_id
+        || typeof raw.context_token !== 'string' || !raw.context_token.trim()
+        || raw.from_user_id === session.ilink_bot_id || raw.to_user_id !== session.ilink_bot_id
+        || raw.group_id || (raw.session_id != null && typeof raw.session_id !== 'string')) return null;
+    return { binding, conversation: await scopeSign('direct-file-conversation', binding, raw.from_user_id, raw.session_id ?? '') };
+  }
+  async function acceptFileScope(session, target, supplied) {
+    if (!scopeId.test(supplied?.binding || '') || !scopeId.test(supplied?.conversation || '') || typeof target !== 'string' || !target) {
+      return { error: fail(409, 'file_context_unverified') };
+    }
+    const binding = await currentFileBinding(session);
+    if (!binding || supplied.binding !== binding) return { error: fail(409, 'binding_scope_changed') };
+    const cache = await readJson(KEYS.contextTokens, {});
+    const entry = cache[target];
+    if (!entry?.token || entry.filePushScope?.binding !== binding || entry.filePushScope?.conversation !== supplied.conversation) {
+      return { error: fail(409, 'file_context_unverified') };
+    }
+    // Never make a request with the replacement session after a concurrent rebind.
+    if ((await getSession())?.bot_token !== session.bot_token) return { error: fail(409, 'binding_scope_changed') };
+    return { token: entry.token };
+  }
 
   async function upstream(session, path, {
     method = 'POST',
@@ -430,7 +465,13 @@ export function createRelay({
         return true;
       });
 
+      const binding = await currentFileBinding(session);
+      for (const [index, raw] of (Array.isArray(data.msgs) ? data.msgs : []).entries()) {
+        const direct = await directFileScope(raw, session, binding);
+        if (direct) rawMsgs[index].file_push_scope = direct;
+      }
       return withStateLock(async () => {
+        if ((await getSession())?.bot_token !== session.bot_token) return fail(409, 'binding_scope_changed');
         const [inbox, seen] = await Promise.all([
           readJson(KEYS.inbox, []),
           readJson(KEYS.seen, []),
@@ -456,9 +497,12 @@ export function createRelay({
         // messages need a recent token; there is no way to mint one).
         const ctxCache = await readJson(KEYS.contextTokens, {});
         let ctxChanged = false;
-        for (const m of msgs) {
-          if (m.from_user_id && m.context_token && ctxCache[m.from_user_id]?.token !== m.context_token) {
-            ctxCache[m.from_user_id] = { token: m.context_token, at: now() };
+        for (const m of fresh) {
+          if (!m.from_user_id || !m.context_token) continue;
+          const prior = ctxCache[m.from_user_id];
+          if (prior?.token !== m.context_token || prior?.filePushScope?.binding !== m.file_push_scope?.binding
+              || prior?.filePushScope?.conversation !== m.file_push_scope?.conversation) {
+            ctxCache[m.from_user_id] = { token: m.context_token, at: now(), filePushScope: m.file_push_scope };
             ctxChanged = true;
           }
         }
@@ -607,9 +651,16 @@ export function createRelay({
     if (!session?.bot_token) return fail(409, 'not_logged_in');
     const toUserId = body?.to_user_id || session.ilink_user_id || '';
     if (!toUserId) return fail(400, 'missing_to_user_id');
-    const ctxCache = await readJson(KEYS.contextTokens, {});
-    const cached = ctxCache[toUserId];
-    if (!cached?.token) return fail(409, 'no_context_token');
+    let contextToken;
+    if (body?.file_push_scope != null) {
+      const scoped = await acceptFileScope(session, toUserId, body.file_push_scope);
+      if (scoped.error) return scoped.error;
+      contextToken = scoped.token;
+    } else {
+      const ctxCache = await readJson(KEYS.contextTokens, {});
+      contextToken = ctxCache[toUserId]?.token;
+      if (!contextToken) return fail(409, 'no_context_token');
+    }
     return sendMessage(session, {
       toUserId,
       text: body.text,
@@ -623,7 +674,7 @@ export function createRelay({
       voiceItem: body.voice_item,
       items: body.items,
       itemList: body.item_list,
-      contextToken: cached.token,
+      contextToken,
     });
   }
 
@@ -695,6 +746,7 @@ export function createRelay({
       logged_in: Boolean(session?.bot_token),
       bot_tail: botId ? botId.slice(-4) : '',
       owner_user_id: ownerId,
+      file_push_binding: await currentFileBinding(session),
       has_owner_context_token: Boolean(ownerCtx?.token),
       owner_context_token_age_ms: ownerCtx?.at ? Math.max(0, now() - ownerCtx.at) : null,
     });
@@ -703,6 +755,10 @@ export function createRelay({
   async function mediaUploadUrl(body) {
     const session = await getSession();
     if (!session?.bot_token) return fail(409, 'not_logged_in');
+    if (body?.file_push_scope != null) {
+      const scoped = await acceptFileScope(session, body.to_user_id, body.file_push_scope);
+      if (scoped.error) return scoped.error;
+    }
     const mediaType = Number(body?.media_type);
     if (mediaType === 4) {
       return fail(400, 'voice_not_supported');

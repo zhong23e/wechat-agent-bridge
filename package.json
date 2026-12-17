@@ -1,6 +1,6 @@
 {
   "name": "wechat-agent-bridge",
-  "version": "1.5.0",
+  "version": "2.0.0",
   "description": "全 AI 通用微信桥：双后端 iLink 中转 + AES-128-ECB 全媒体收发 + 多账号隔离 + MCP/file/webhook/Muse 适配层 + 一键部署",
   "type": "module",
   "private": true,

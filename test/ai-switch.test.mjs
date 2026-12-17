@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createRelay } from '../src/relay-core.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -12,6 +13,7 @@ import { ProcessedStore, processBatch } from '../scripts/bridge.mjs';
 import { createAiTestSwitch, queuedAt, replayed } from '../src/ai-switch.mjs';
 import { writeFileAtomic } from '../src/fs-utils.mjs';
 import { createDeepSeekPilot } from '../adapters/deepseek-pilot.mjs';
+import { decryptAesEcb } from '../src/media.mjs';
 
 function message(id, text, sender = 'owner') {
   return { message_id: id, create_time_ms: id, text, from_user_id: sender, context_token: 'fixture' };
@@ -157,14 +159,61 @@ test('AI test: a message before a pending switch cannot precheck past that switc
 });
 
 async function bridgeFixture(t, {
-  messages, onPoll = () => {}, mergeWindowMs = 100, preSendRecheck = true, deepSeekFixture = false,
+  messages, onPoll = () => {}, mergeWindowMs = 100, preSendRecheck = true, deepSeekFixture = false, fileReplyTimeoutMs = 3000, sendAck = null, fileAcceptAck = false, rejectUpload = false, guardedFileRelay = false, pushAck = null, realIlink = false,
 }) {
   const dir = mkdtempSync(join(tmpdir(), 'wechat-ai-cli-fixture-'));
-  const state = { incoming: [...messages], sent: [], polls: [], ownerReads: 0, stdout: '', stderr: '' };
+  const proof = { binding: 'a'.repeat(64), conversation: 'b'.repeat(64) };
+  const state = { incoming: [...messages], sent: [], sentAt: [], pushed: [], pushedAt: [], uploads: [], polls: [], ownerReads: 0, stdout: '', stderr: '', proof };
+  const bot = 'offline-robot-1@im.bot';
+  const token = 'fixture-not-a-credential';
+  state.upstream = [];
+  const db = new Map([['session', JSON.stringify({
+    bot_token: 'offline-bot-credential-fixture', ilink_user_id: 'owner', ilink_bot_id: bot,
+  })]]);
+  const core = realIlink && createRelay({
+    store: {
+      get: async key => db.get(key) ?? null,
+      put: async (key, value) => { db.set(key, value); },
+      delete: async key => { db.delete(key); },
+    },
+    relayToken: token,
+    async fetchImpl(url, opts) {
+      const inputs = JSON.parse(opts.body);
+      const path = new URL(url).pathname;
+      state.upstream.push({ path, inputs });
+      if (path.endsWith('/getupdates')) {
+        const msgs = state.incoming.splice(0).map(m => ({
+          to_user_id: bot, message_type: 1, session_id: 'test-original',
+          ...m,
+          item_list: m.item_list?.length ? m.item_list : [{ type: 1, text_item: { text: m.text } }],
+        }));
+        return Response.json({ ret: 0, msgs, get_updates_buf: 'offline-test-cursor' });
+      }
+      if (path.endsWith('/getuploadurl')) return Response.json({ ret: 0, upload_param: 'offline-fixture-upload' });
+      if (path.endsWith('/sendmessage')) {
+        if (realIlink === 'no_file_confirmation' && inputs.msg.item_list.some(i => i.type === 4)) return Response.json({ ret: 0 });
+        return Response.json({ ret: 0, message_id: 900 + state.upstream.length });
+      }
+      assert.fail('Unexpected fake iLink request ' + path);
+    },
+  });
   const relay = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const payload = chunks.length ? JSON.parse(Buffer.concat(chunks)) : {};
+    if (core) {
+      if (req.url === '/send') state.sent.push(payload);
+      if (req.url === '/push') state.pushed.push(payload);
+      if (req.url === '/media/upload_url') state.uploads.push(payload);
+      const outcome = await core.handle(new Request('http://fake-relay' + req.url, {
+        method: req.method, headers: { authorization: 'Bearer ' + token },
+        ...(req.method === 'POST' ? { body: JSON.stringify(payload) } : {}),
+      }));
+      res.statusCode = outcome.status;
+      res.setHeader('content-type', 'application/json');
+      res.end(await outcome.text());
+      return;
+    }
     let reply;
     switch (req.url) {
       case '/poll':
@@ -172,9 +221,34 @@ async function bridgeFixture(t, {
         await onPoll(payload, state);
         reply = { ok: true, received: state.incoming.length, inbox_size: state.incoming.length };
         break;
-      case '/inbox?ack=1': reply = { ok: true, messages: state.incoming.splice(0) }; break;
-      case '/whoami': state.ownerReads++; reply = { ok: true, owner_user_id: 'owner' }; break;
-      case '/send': state.sent.push(payload); reply = { ok: true, message_id: 100 + state.sent.length }; break;
+      case '/inbox?ack=1': reply = { ok: true, messages: state.incoming.splice(0).map(m =>
+        guardedFileRelay ? { file_push_scope: proof, ...m } : m) }; break;
+      case '/whoami': state.ownerReads++; reply = { ok: true, owner_user_id: 'owner', bot_tail: 'test',
+        ...(guardedFileRelay ? { file_push_binding: proof.binding } : {}) }; break;
+      case '/media/upload_url':
+        state.uploads.push(payload);
+        if (rejectUpload) { res.statusCode = 409; reply = { ok: false, error: 'fixture_upload_refused' }; }
+        else reply = { ok: true, upload_param: 'offline-fixture-upload' };
+        break;
+      case '/push':
+        state.pushed.push(payload); state.pushedAt.push(Date.now());
+        assert.deepEqual(payload.file_push_scope, proof);
+        assert.equal(payload.to_user_id, 'owner');
+        assert.equal(payload.context_token, undefined, 'push must use the matching current address internally');
+        if (typeof pushAck === 'function') {
+          const ack = pushAck(payload, state);
+          res.statusCode = ack.status;
+          reply = ack.data;
+        } else reply = { ok: true, message_id: 500 + state.pushed.length };
+        break;
+      case '/send':
+        state.sent.push(payload); state.sentAt.push(Date.now());
+        if (typeof sendAck === 'function') {
+          const ack = sendAck(payload, state);
+          res.statusCode = ack.status;
+          reply = ack.data;
+        } else reply = sendAck ?? { ok: true, message_id: 100 + state.sent.length };
+        break;
       default: res.statusCode = 404; reply = { ok: false };
     }
     res.setHeader('content-type', 'application/json');
@@ -183,6 +257,7 @@ async function bridgeFixture(t, {
   relay.listen(0, '127.0.0.1');
   await once(relay, 'listening');
   const capture = join(dir, 'deepseek-requests.jsonl');
+  const mediaCapture = join(dir, 'encrypted-fixture-cdn-body.jsonl');
   const preload = join(dir, 'offline-network.cjs');
   writeFileSync(preload, [
     "const fs = require('node:fs');",
@@ -192,6 +267,10 @@ async function bridgeFixture(t, {
     "    fs.appendFileSync(process.env.FIXTURE_CAPTURE, options.body + '\\n');",
     "    return new Response(JSON.stringify({ choices: [{ message: { content: 'pong fixture' } }], usage: { prompt_tokens: 17, completion_tokens: 4 } }));",
     '  }',
+    "  if (String(url).startsWith('https://novac2c.cdn.weixin.qq.com/c2c/upload?')) {",
+    "    fs.appendFileSync(process.env.FIXTURE_MEDIA_CAPTURE, JSON.stringify(Buffer.from(options.body).toString('base64')) + '\\n');",
+    "    return new Response('', { status: 200, headers: { 'x-encrypted-param': 'offline-fixture-confirmed' } });",
+    "  }",
     "  if (String(url).startsWith(process.env.RELAY_URL + '/')) return realFetch(url, options);",
     "  throw new Error('Non-loopback network disabled in CLI test');",
     '};',
@@ -207,6 +286,7 @@ async function bridgeFixture(t, {
       DEEPSEEK_API_KEY: deepSeekFixture ? 'fixture-only-not-a-key' : '',
       FIXTURE_DEEPSEEK: deepSeekFixture ? '1' : '0',
       FIXTURE_CAPTURE: capture,
+      FIXTURE_MEDIA_CAPTURE: mediaCapture,
       HTTP_PROXY: '',
       HTTPS_PROXY: '',
       ALL_PROXY: '',
@@ -221,7 +301,8 @@ async function bridgeFixture(t, {
       ENABLE_TYPING: '0',
       PRE_SEND_RECHECK: preSendRecheck ? '1' : '0',
       DOWNLOAD_MEDIA: '0',
-      FILE_REPLY_TIMEOUT_MS: '3000',
+      FILE_REPLY_TIMEOUT_MS: String(fileReplyTimeoutMs),
+      FILE_ACCEPT_ACK: fileAcceptAck ? '1' : '0',
       MAX_REPLY_CHARS: '1800',
       POLL_NIGHT_SLEEP_MS: '0',
       POLL_MS: '15',
@@ -251,6 +332,7 @@ async function bridgeFixture(t, {
   const inbox = join(dir, 'file-fixture', 'inbox');
   const outbox = join(dir, 'file-fixture', 'outbox');
   state.inbox = inbox;
+  state.readMediaFixture = (i) => Buffer.from(JSON.parse(readFileSync(mediaCapture, 'utf8').trim().split('\n')[i]), 'base64');
   state.hasMuseInput = (id) => existsSync(join(inbox, id + '-owner.json'));
   state.replyFromMuse = async (id, expectedInput, text) => {
     const key = id + '-owner';
@@ -544,3 +626,252 @@ test('DeepSeek switch: missing configuration or exhausted pilot leaves Muse unar
   }
 });
 
+test('file bridge picks up a late file reply once, without claiming orphan output', { timeout: 8000 }, async (t) => {
+  const state = await bridgeFixture(t, {
+    messages: [{ message_id: 251, from_user_id: 'owner', text: '请生成 demo.txt 并回传', create_time_ms: Date.now(), context_token: 'fixture-context', item_list: [] }],
+    fileReplyTimeoutMs: 120, guardedFileRelay: true,
+  });
+  await state.waitFor(() => state.stdout.includes('handled 1 message(s)'));
+  assert.equal(state.sent.length, 0);
+  const inboxFile = join(state.inbox, '251-owner.json');
+  assert.equal(existsSync(inboxFile), true);
+  const outbox = join(state.inbox, '..', 'outbox');
+  const orphan = join(outbox, '999-owner.reply.json');
+  writeFileAtomic(orphan, JSON.stringify({ text: 'must not send an orphan' }));
+  const late = join(outbox, '251-owner.reply.json');
+  writeFileAtomic(late, JSON.stringify({
+    text: '测试文件已完成',
+    file_item: { file_name: 'demo.txt', media: { encrypt_query_param: 'synthetic' } },
+  }));
+  await state.waitFor(() => state.pushed.length === 2);
+  assert.deepEqual(state.pushed.map((sent) => [sent.text, sent.items?.[0]?.file_item?.file_name]),
+    [[undefined, 'demo.txt'], ['测试文件已完成', undefined]]);
+  await state.waitFor(() => !existsSync(late) && !existsSync(inboxFile));
+  await delay(600);
+  assert.equal(state.sent.length, 0);
+  assert.equal(state.pushed.length, 2);
+  assert.equal(existsSync(orphan), true);
+});
+
+test('bridge does not resend an unconfirmed late reply and keeps both files', { timeout: 8000 }, async (t) => {
+  const state = await bridgeFixture(t, {
+    messages: [{ message_id: 252, from_user_id: 'owner', text: 'late delivery fixture',
+      create_time_ms: Date.now(), context_token: 'fixture-context', item_list: [] }],
+    fileReplyTimeoutMs: 120,
+    sendAck: { ok: true },
+  });
+  await state.waitFor(() => state.stdout.includes('handled 1 message(s)'));
+  const late = join(state.inbox, '..', 'outbox', '252-owner.reply.json');
+  const intake = join(state.inbox, '252-owner.json');
+  writeFileAtomic(late, JSON.stringify({ text: 'late result without upstream ID' }));
+  await state.waitFor(() => state.stdout.includes('durable file delivery unknown'));
+  await delay(1150);
+  assert.equal(state.sent.length, 1);
+  assert.equal(existsSync(late), true);
+  assert.equal(existsSync(intake), true);
+});
+
+test('owner gets a durable task receipt before the worker writes a reply; /status reports confirmation', { timeout: 10000 }, async (t) => {
+  const incoming = { message_id: 253, from_user_id: 'owner', text: 'prepare demo.txt',
+    create_time_ms: Date.now(), context_token: 'fixture-context', item_list: [] };
+  const state = await bridgeFixture(t, { messages: [incoming], fileReplyTimeoutMs: 800, fileAcceptAck: true });
+  const started = Date.now();
+  await state.waitFor(() => state.sent.length > 0);
+  const first = state.sent[0].text || '';
+  const receipt = first.match(/F-[A-F0-9]{10}/)?.[0];
+  assert.ok(receipt, 'ack contains a stable task identifier');
+  assert.equal(existsSync(join(state.inbox, '253-owner.json')), true, 'the task is durable before acknowledgment');
+  assert.equal(existsSync(join(state.inbox, '..', 'outbox', '253-owner.reply.json')), false);
+  const wroteAt = Date.now();
+  await state.replyFromMuse(253, 'prepare demo.txt', 'local file prepared');
+  await state.waitFor(() => state.sent.some((s) => s.text === 'local file prepared'));
+  state.incoming.push({ ...incoming, message_id: 254, text: '/status ' + receipt });
+  await state.waitFor(() => state.sent.some((s) => typeof s.text === 'string' && s.text.includes('微信上游已确认') && s.text.includes(receipt)));
+  assert.equal(state.sent.filter((s) => s.text === 'local file prepared').length, 1);
+  t.diagnostic('loopback smoke: receipt awaited from ' + started + ', file reply observed ' + (Date.now() - wroteAt) + ' ms after writing including status');
+});
+
+test('a complete late demo.txt takes the real encrypted file upload and one confirmed send', { timeout: 14000 }, async (t) => {
+  const state = await bridgeFixture(t, { messages: [], fileReplyTimeoutMs: 120, fileAcceptAck: true, guardedFileRelay: true });
+  const samples = [];
+  for (let i = 0; i < 5; i++) {
+    const id = 300 + i;
+    const task = 'prepare demo.txt ' + i;
+    const plain = Buffer.from('offline synthetic artifact ' + i);
+    const original = join(state.inbox, '..', 'demo-' + i + '.txt');
+    const outbox = join(state.inbox, '..', 'outbox', id + '-owner.reply.json');
+    const enqueueAt = Date.now();
+    state.incoming.push(message(id, task));
+    await state.waitFor(() => state.sent.some(s => s.text?.includes('已接单：')));
+    // Do not let a receipt from an earlier iteration satisfy this case.
+    await state.waitFor(() => state.sent.filter(s => s.text?.startsWith('已接单：')).length === i + 1);
+    const ackAt = state.sentAt[state.sent.findLastIndex(s => s.text?.startsWith('已接单：'))];
+    writeFileAtomic(outbox, '{"file_path":');
+    await delay(165);
+    assert.equal(state.uploads.length, i, 'partial JSON must not start an upload');
+    writeFileSync(original, plain);
+    const outputAt = Date.now();
+    writeFileAtomic(outbox, JSON.stringify({ file_path: original, file_name: 'demo.txt' }));
+    await state.waitFor(() => state.pushed.filter(s => s.items?.[0]?.file_item?.file_name === 'demo.txt').length === i + 1);
+    const sentAt = state.pushedAt[i];
+    assert.equal(state.uploads.length, i + 1);
+    assert.equal(state.uploads[i].media_type, 3);
+    assert.deepEqual(decryptAesEcb(state.readMediaFixture(i), Buffer.from(state.uploads[i].aeskey, 'hex')), plain);
+    await state.waitFor(() => !existsSync(outbox));
+    samples.push({ receiptMs: ackAt - enqueueAt, writtenToSendMs: sentAt - outputAt });
+  }
+  assert.equal(state.pushed.filter(s => s.items?.[0]?.file_item?.file_name === 'demo.txt').length, 5);
+  t.diagnostic('loopback timings (not live WeChat) ' + JSON.stringify(samples));
+});
+
+test('an explicit upload refusal is failed, retains the artifact, and never calls WeChat send', { timeout: 6500 }, async (t) => {
+  const state = await bridgeFixture(t, { messages: [message(401, 'prepare a file')], fileReplyTimeoutMs: 120, rejectUpload: true, guardedFileRelay: true });
+  await state.waitFor(() => state.stdout.includes('handled 1 message(s)'));
+  const f = join(state.inbox, '..', 'refused.txt');
+  writeFileSync(f, 'synthetic fixture');
+  const late = join(state.inbox, '..', 'outbox', '401-owner.reply.json');
+  writeFileAtomic(late, JSON.stringify({ file_path: f }));
+  await state.waitFor(() => state.stdout.includes('durable file delivery failed'));
+  assert.equal(state.uploads.length, 1);
+  assert.equal(state.sent.length, 0);
+  assert.equal(existsSync(late), true);
+});
+
+test('guest status is silent and fake probes never emit ordinary task receipts', { timeout: 8000 }, async (t) => {
+  const state = await bridgeFixture(t, { fileAcceptAck: true, messages: [
+    message(571, '/status', 'guest'), message(572, '/ai test'), message(573, 'isolated fake probe'),
+  ] });
+  await state.waitFor(() => state.sent.some(x => x.text?.includes('【假后端测试】')));
+  await delay(400);
+  assert.equal(state.sent.length, 2);
+  assert.equal(state.sent.every(x => x.to_user_id === 'owner' && !x.text.includes('已接单：')), true);
+  assert.equal(state.hasMuseInput(573), false);
+});
+
+test('durable file failure logs a safe relay status and reason without replay or sensitive response fields', { timeout: 6500 }, async (t) => {
+  const state = await bridgeFixture(t, {
+    messages: [message(701, 'offline diagnostic fixture')],
+    fileReplyTimeoutMs: 120,
+    guardedFileRelay: true,
+    pushAck(payload) {
+      assert.equal(payload.items?.[0]?.file_item?.file_name, 'diagnosis.txt');
+      return {
+        status: 502,
+        data: { ok: false, error: 'send_not_confirmed', response_text: 'fixture-private-response-body' },
+      };
+    },
+  });
+  await state.waitFor(() => state.stdout.includes('handled 1 message(s)'));
+  const f = join(state.inbox, '..', 'diagnosis.txt');
+  writeFileSync(f, 'diagnosis-only fixture');
+  const outbox = join(state.inbox, '..', 'outbox', '701-owner.reply.json');
+  writeFileAtomic(outbox, JSON.stringify({ file_path: f }));
+  await state.waitFor(() => state.stdout.includes('durable file delivery unknown'));
+  assert.match(state.stdout, /stage=submit http=502 reason=send_not_confirmed/);
+  assert.doesNotMatch(state.stdout, /fixture-private-response-body|diagnosis\.txt|offline diagnostic fixture/);
+  await delay(220);
+  assert.equal(state.pushed.length, 1);
+  assert.equal(state.sent.length, 0);
+  assert.equal(state.uploads.length, 1);
+  assert.equal(existsSync(outbox), true);
+});
+test('new bridge submits an ordinary owner file once via guarded push, not the old /send, and captions are separate', { timeout: 7000 }, async (t) => {
+  const s = await bridgeFixture(t, {
+    messages: [message(801, 'file delivery fixture')],
+    fileReplyTimeoutMs: 120,
+    guardedFileRelay: true,
+    sendAck() {
+      return { status: 502, data: { ok: false, error: 'send_not_confirmed' } };
+    },
+  });
+  await s.waitFor(() => s.stdout.includes('handled 1 message(s)'));
+  const f = join(s.inbox, '..', 'owner-artifact.txt');
+  writeFileSync(f, 'fixture');
+  const outbox = join(s.inbox, '..', 'outbox', '801-owner.reply.json');
+  writeFileAtomic(outbox, JSON.stringify({ file_path: f, text: 'separate caption' }));
+  await s.waitFor(() => s.pushed.length >= 2 || s.sent.length > 0);
+  assert.equal(s.sent.length, 0, 'do not try the old route or fall back to it');
+  assert.equal(s.pushed.length, 2);
+  assert.equal(s.uploads.length, 1);
+  assert.deepEqual(s.uploads[0].file_push_scope, s.proof, 'require safe scope before encrypt/upload');
+  assert.equal(s.pushed[0].items?.[0]?.file_item?.file_name, 'owner-artifact.txt');
+  assert.equal(s.pushed[0].text, undefined);
+  assert.equal(s.pushed[1].text, 'separate caption');
+  assert.equal(s.pushed[1].items, undefined);
+  await s.waitFor(() => !existsSync(outbox));
+  await delay(220);
+  assert.equal(s.sent.length, 0);
+  assert.equal(s.pushed.length, 2);
+});
+
+test('real CLI+relay sends an encrypted file with fresh same-chat context; ambiguous outcome never switches route', { timeout: 12000 }, async (t) => {
+  for (const ambiguous of [false, true]) {
+    const a = await bridgeFixture(t, {
+      messages: [message(851, 'initial file task')], fileReplyTimeoutMs: 120,
+      realIlink: ambiguous ? 'no_file_confirmation' : true,
+    });
+    await a.waitFor(() => a.stdout.includes('handled 1 message(s)'));
+    a.incoming.push({ ...message(852, '/status'), context_token: 'latest-same-chat-fixture' });
+    await a.waitFor(() => a.sent.length === 1);
+    const localFile = join(a.inbox, '..', 'real-pipeline.txt');
+    const outbox = join(a.inbox, '..', 'outbox', '851-owner.reply.json');
+    writeFileSync(localFile, 'true relay core synthetic');
+    writeFileAtomic(outbox, JSON.stringify({ file_path: localFile, text: 'fixture caption' }));
+    await a.waitFor(() => ambiguous ? a.stdout.includes('reason=send_not_confirmed') : !existsSync(outbox));
+    const upstreamMedia = a.upstream.filter(x => x.path.endsWith('/sendmessage')).map(x => x.inputs.msg)
+      .filter(x => x.item_list.some(i => i.type === 4));
+    assert.equal(upstreamMedia.length, 1);
+    assert.equal(upstreamMedia[0].context_token, 'latest-same-chat-fixture');
+    assert.equal(upstreamMedia[0].item_list.length, 1);
+    assert.equal(upstreamMedia[0].item_list[0].file_item.file_name, 'real-pipeline.txt');
+    assert.equal(a.uploads.length, 1);
+    assert.equal(a.pushed.length, ambiguous ? 1 : 2);
+    assert.equal(a.sent.length, 1, 'only the /status answer uses normal /send');
+    assert.equal(existsSync(outbox), ambiguous);
+    await delay(220);
+    assert.equal(a.pushed.length, ambiguous ? 1 : 2);
+  }
+});
+
+test('real CLI+relay refuse another session before CDN upload or push', { timeout: 9000 }, async (t) => {
+  const a = await bridgeFixture(t, {
+    messages: [message(854, 'original private session')], fileReplyTimeoutMs: 120, realIlink: true,
+  });
+  await a.waitFor(() => a.stdout.includes('handled 1 message(s)'));
+  a.incoming.push({ ...message(855, '/status'), session_id: 'not-the-original', context_token: 'wrong-chat-fixture' });
+  await a.waitFor(() => a.sent.length === 1);
+  const localFile = join(a.inbox, '..', 'do-not-deliver.txt');
+  const outbox = join(a.inbox, '..', 'outbox', '854-owner.reply.json');
+  writeFileSync(localFile, 'wrong session fixture');
+  writeFileAtomic(outbox, JSON.stringify({ file_path: localFile }));
+  await a.waitFor(() => a.stdout.includes('stage=upload_url http=409 reason=file_context_unverified'));
+  assert.equal(a.pushed.length, 0);
+  assert.equal(a.sent.length, 1);
+  assert.equal(a.upstream.filter(x => x.path.endsWith('/getuploadurl')).length, 0);
+  assert.equal(existsSync(outbox), true);
+});
+
+test('legacy relay without verified private-chat scope keeps the file unsent', { timeout: 7000 }, async (t) => {
+  const a = await bridgeFixture(t, { messages: [message(856, 'old relay fixture')], fileReplyTimeoutMs: 120 });
+  await a.waitFor(() => a.stdout.includes('handled 1 message(s)'));
+  const file = join(a.inbox, '..', 'legacy-kept.txt');
+  const outbox = join(a.inbox, '..', 'outbox', '856-owner.reply.json');
+  writeFileSync(file, 'no private context owner proof');
+  writeFileAtomic(outbox, JSON.stringify({ file_path: file }));
+  await a.waitFor(() => a.stdout.includes('stage=prepare http=none reason=file_context_unverified'));
+  assert.equal(a.uploads.length, 0);
+  assert.equal(a.pushed.length, 0);
+  assert.equal(a.sent.length, 0);
+  assert.equal(existsSync(outbox), true);
+});
+
+test('guarded separate sends still enforce the total attachment limit before uploading anything', { timeout: 6500 }, async (t) => {
+  const a = await bridgeFixture(t, { messages: [message(857, 'too many files')], fileReplyTimeoutMs: 120, guardedFileRelay: true });
+  await a.waitFor(() => a.stdout.includes('handled 1 message(s)'));
+  const outbox = join(a.inbox, '..', 'outbox', '857-owner.reply.json');
+  writeFileAtomic(outbox, JSON.stringify({ items: Array.from({ length: 5 }, (_, n) =>
+    ({ type: 4, file_item: { file_name: 'offline-' + n, media: { encrypt_query_param: 'fixture' } } })) }));
+  await a.waitFor(() => a.stdout.includes('stage=prepare http=none reason=too_many_attachments'));
+  assert.equal(a.uploads.length + a.sent.length + a.pushed.length, 0);
+  assert.equal(existsSync(outbox), true);
+});

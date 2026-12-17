@@ -24,7 +24,8 @@
 import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
-import { createFileInboxAdapter } from '../adapters/file-inbox.mjs';
+import { fileReplyTimedOut } from '../adapters/file-inbox.mjs';
+import { createDurableFileInboxAdapter, parseFileStatus } from '../adapters/durable-file-inbox.mjs';
 import { createWebhookAdapter } from '../adapters/webhook.mjs';
 import { createMuseAdapter } from '../adapters/muse.mjs';
 import { createDeepSeekPilot } from '../adapters/deepseek-pilot.mjs';
@@ -40,9 +41,12 @@ import {
 } from '../src/fs-utils.mjs';
 import { downloadMedia, extractMediaRefs, uploadMedia } from '../src/media.mjs';
 import { WatchdogTracker } from '../src/ops.mjs';
+import { MAX_MEDIA_ATTACHMENTS } from '../src/relay-core.mjs';
 import { QuoteIndex } from '../src/quote-index.mjs';
 
 const msgKey = (m) => `${m.message_id}:${m.from_user_id}`;
+const sameFileConversation = (a, b) =>
+  a?.binding === b?.binding && a?.conversation === b?.conversation;
 
 // ---- pure helpers (exported for tests) ---------------------------------
 
@@ -56,13 +60,15 @@ export function mergeMessages(messages, windowMs) {
     const gap = last && m.create_time_ms != null && last.create_time_ms != null
       ? m.create_time_ms - last.create_time_ms
       : null;
-    if (last && last.from_user_id === m.from_user_id && gap != null && gap >= 0 && gap <= windowMs) {
+    if (last && last.from_user_id === m.from_user_id && sameFileConversation(last.file_push_scope, m.file_push_scope)
+        && gap != null && gap >= 0 && gap <= windowMs) {
       last.text = [last.text, m.text].filter(Boolean).join('\n');
       last.item_list = [...(last.item_list || []), ...(m.item_list || [])];
       if (Array.isArray(last.media) || Array.isArray(m.media)) {
         last.media = [...(last.media || []), ...(m.media || [])];
       }
       last.context_token = m.context_token;
+      if (m.file_push_scope) last.file_push_scope = m.file_push_scope;
       last.message_id = m.message_id;
       last.message_ids.push(...(m.message_ids?.length ? m.message_ids : [m.message_id]));
       last.create_time_ms = m.create_time_ms;
@@ -236,6 +242,7 @@ function appendBurst(baseMsg, extras) {
     if (extra.quote_msg_id != null && merged.quote_msg_id == null) merged.quote_msg_id = extra.quote_msg_id;
     if (extra.quoted_message != null && merged.quoted_message == null) merged.quoted_message = extra.quoted_message;
     if (extra.context_token) merged.context_token = extra.context_token;
+    if (extra.file_push_scope) merged.file_push_scope = extra.file_push_scope;
     if (extra.message_id != null) merged.message_id = extra.message_id;
     merged.message_ids.push(...(extra.message_ids?.length ? extra.message_ids : [extra.message_id]));
     if (extra.create_time_ms != null) merged.create_time_ms = extra.create_time_ms;
@@ -287,6 +294,13 @@ async function processAiTestBatch(messages, options) {
 
 // One batch through whitelist -> dedupe -> merge -> quote enrich -> typing ->
 // adapter -> pre-send recheck -> reply -> mark processed (or retry/dead-letter).
+function logFileDeliveryFailure(result, log) {
+  if (!result.state || result.state === 'confirmed') return;
+  const { stage, http, reason } = result.diagnostic ?? { stage: 'state', http: 0, reason: 'unclassified' };
+  log('durable file delivery ' + result.state + '; no automatic resend'
+    + ' stage=' + stage + ' http=' + (http || 'none') + ' reason=' + reason);
+}
+
 export async function processBatch(messages, options = {}) {
   const {
     adapter, sendReply, allowlist = null, ownerUserId = '', mergeWindowMs = 3000,
@@ -294,7 +308,7 @@ export async function processBatch(messages, options = {}) {
     quoteIndex = null, deadLetter = null, maxRetries = 3,
     prepareMessage = null, typingStart = null, typingStop = null,
     recheckNewer = null, maxRechecks = 2, log = () => {},
-    aiTest = null, sendAiTestText = null,
+    aiTest = null, sendAiTestText = null, lateFileScope = null, onFileAccepted = null,
   } = options;
   if (aiTest) return processAiTestBatch(messages, {
     ...options, aiTest, ownerUserId, allowlist, processed, sendAiTestText, log, recheckNewer,
@@ -340,12 +354,13 @@ export async function processBatch(messages, options = {}) {
 
       let reply = null;
       let rechecks = 0;
-      await typingStart?.(current).catch(() => {});
+      const typing = typingStart?.(current).catch(() => {});
+      if (!adapter.attempt) await typing;
       try {
         while (true) {
-          reply = await adapter.onMessage(current);
+          reply = await adapter.onMessage(current, { scope: lateFileScope, onAccepted: onFileAccepted });
           if (recheckNewer && rechecks < maxRechecks) {
-            const newer = await recheckNewer(current.from_user_id);
+            const newer = await recheckNewer(current.from_user_id, current.file_push_scope);
             if (Array.isArray(newer) && newer.length > 0) {
               rechecks++;
               const preparedNewer = [];
@@ -362,6 +377,7 @@ export async function processBatch(messages, options = {}) {
                 if (prepareMessage) nm = await prepareMessage(nm);
                 preparedNewer.push(nm);
               }
+              adapter.supersede?.(current);
               current = appendBurst(current, preparedNewer);
               log(`pre-send recheck merged ${newer.length} newer message(s), re-running adapter`);
               continue;
@@ -370,11 +386,16 @@ export async function processBatch(messages, options = {}) {
           break;
         }
       } finally {
-        await typingStop?.(current).catch(() => {});
+        const stopTyping = typingStop?.(current).catch(() => {});
+        if (!adapter.attempt) await stopTyping;
       }
 
-      if (hasReplyContent(reply)) {
-        const sentMeta = await sendReply(current, reply);
+      if (reply?.[fileReplyTimedOut]) {
+        adapter.deferLateReply(current, lateFileScope);
+      } else if (hasReplyContent(reply)) {
+        const result = adapter.attempt ? await adapter.attempt(current, reply, sendReply) : { meta: await sendReply(current, reply) };
+        logFileDeliveryFailure(result, log);
+        const sentMeta = result.meta;
         if (quoteIndex) {
           const mediaNames = [reply.file_name || reply.image_path || reply.file_path || reply.video_path]
             .filter(Boolean)
@@ -469,6 +490,7 @@ async function main() {
   const MAX_REPLY_CHARS = Number(envOrCfg('MAX_REPLY_CHARS', '1800'));
   const MAX_SEND_RETRIES = Number(envOrCfg('MAX_SEND_RETRIES', '3'));
   const ENABLE_TYPING = envOrCfg('ENABLE_TYPING', '1') !== '0';
+  const FILE_ACCEPT_ACK = envOrCfg('FILE_ACCEPT_ACK', '1') !== '0';
   const ENABLE_PRE_SEND_RECHECK = envOrCfg('PRE_SEND_RECHECK', '1') !== '0';
   const allowlist = parseAllowlist(envOrCfg('ALLOWED_USER_IDS', ''));
 
@@ -486,9 +508,10 @@ async function main() {
 
   let adapter;
   if (ADAPTER === 'file') {
-    adapter = createFileInboxAdapter({
+    adapter = createDurableFileInboxAdapter({
       dir: envOrCfg('FILE_BRIDGE_DIR', paths.fileBridgeDir),
       timeoutMs: Number(envOrCfg('FILE_REPLY_TIMEOUT_MS', '120000')),
+      journalDir: join(paths.runDir, 'file-delivery'),
     });
   } else if (ADAPTER === 'webhook') {
     adapter = createWebhookAdapter({
@@ -536,11 +559,12 @@ async function main() {
   );
   const log = (s) => console.log(new Date().toISOString(), `[${paths.name}]`, s);
 
-  async function call(path, method = 'GET', body) {
+  async function call(path, method = 'GET', body, { signal } = {}) {
     const res = await fetch(`${RELAY_URL}${path}`, {
       method,
       headers: { authorization: `Bearer ${RELAY_TOKEN}`, 'content-type': 'application/json' },
       body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined,
+      signal,
     });
     let data = null;
     try { data = await res.json(); } catch { /* status carries it */ }
@@ -558,7 +582,9 @@ async function main() {
   async function requestUploadUrl(payload) {
     const res = await call('/media/upload_url', 'POST', payload);
     if (!res.data?.ok) {
-      throw new Error(`upload_url failed: ${res.data?.error || res.status}`);
+      const error = new Error(`upload_url failed: ${res.data?.error || res.status}`);
+      error.fileDeliveryDiagnostic = deliveryDiagnostic('upload_url', res.status, res.data?.error);
+      throw error;
     }
     return res.data;
   }
@@ -595,17 +621,51 @@ async function main() {
     return { ...msg, downloaded_media: downloaded };
   }
 
-  async function sendReply(msg, reply) {
+  const safeRelayReasons = new Set([
+    'send_not_confirmed', 'upstream_error', 'upstream_timeout', 'upstream_unreachable',
+    'upstream_invalid_json', 'not_logged_in', 'session_expired', 'no_context_token',
+    'binding_scope_changed', 'file_context_unverified', 'nothing_to_send', 'too_many_attachments',
+    'missing_to_user_id', 'voice_not_supported', 'upload_url_not_returned',
+  ]);
+  function deliveryDiagnostic(stage, status, error) {
+    const http = Number.isInteger(status) && status >= 100 && status <= 599 ? status : 0;
+    const reason = safeRelayReasons.has(error) ? error : 'unclassified';
+    return { stage, http, reason };
+  }
+
+  async function sendReply(msg, reply, { retries, beforeSend, fileBinding } = {}) {
     if (replyHasVoice(reply)) {
       throw new Error('voice_not_supported');
     }
     const items = Array.isArray(reply.items) ? [...reply.items] : [];
+    const fields = [['image', 2], ['file', 4], ['video', 5]];
+    const provided = fields.flatMap(([name, type]) => {
+      const item = reply[name + '_item'] ?? (reply[name] ? { media: reply[name] } : null);
+      return item ? [{ type, [name + '_item']: item }] : [];
+    });
+    const attachmentCount = provided.length + fields.filter(([name]) => reply[name + '_path']).length
+      + items.filter(it => [2, 4, 5].includes(Number(it?.type))).length;
+    const guarded = Boolean(beforeSend && attachmentCount);
+    if (guarded && attachmentCount > MAX_MEDIA_ATTACHMENTS) {
+      const error = new Error('too_many_attachments');
+      error.fileDeliveryDiagnostic = deliveryDiagnostic('prepare', 0, 'too_many_attachments');
+      throw error;
+    }
+    const fileScope = msg.file_push_scope;
+    if (guarded && (!fileBinding || fileScope?.binding !== fileBinding || !/^[a-f0-9]{64}$/.test(fileScope.conversation || ''))) {
+      const error = new Error('file_context_unverified');
+      error.fileDeliveryDiagnostic = deliveryDiagnostic('prepare', 0, 'file_context_unverified');
+      throw error;
+    }
+    const requestUpload = guarded
+      ? (data) => requestUploadUrl({ ...data, file_push_scope: fileScope })
+      : requestUploadUrl;
     if (reply.image_path) {
       const uploaded = await uploadMedia({
         kind: 'image',
         filePath: reply.image_path,
         toUserId: msg.from_user_id,
-        requestUploadUrl,
+        requestUploadUrl: requestUpload,
       });
       items.push(uploaded.item);
     }
@@ -615,7 +675,7 @@ async function main() {
         filePath: reply.file_path,
         fileName: reply.file_name || basename(reply.file_path),
         toUserId: msg.from_user_id,
-        requestUploadUrl,
+        requestUploadUrl: requestUpload,
       });
       items.push(uploaded.item);
     }
@@ -625,27 +685,74 @@ async function main() {
         filePath: reply.video_path,
         playLength: reply.play_length,
         toUserId: msg.from_user_id,
-        requestUploadUrl,
+        requestUploadUrl: requestUpload,
       });
       items.push(uploaded.item);
     }
 
-    const sendWithConfirm = async (payload, retries = 2) => {
+    const sendWithConfirm = async (payload, retries = 2, path = '/send') => {
       let lastRes = null;
       for (let attempt = 0; attempt <= retries; attempt++) {
-        const res = await call('/send', 'POST', payload);
+        beforeSend?.();
+        let res;
+        try {
+          res = await call(path, 'POST', payload);
+        } catch (error) {
+          error.fileDeliveryDiagnostic = {
+            stage: 'submit', http: 0,
+            reason: error?.name === 'TimeoutError' || error?.name === 'AbortError'
+              ? 'relay_timeout' : 'relay_transport',
+          };
+          throw error;
+        }
         if (hasConfirmedMessageId(res.data)) return res.data;
         lastRes = res;
         // Never retry 4xx client/auth/voice errors.
         if (res.status >= 400 && res.status < 500) break;
         if (attempt < retries) await sleep(500 * 2 ** attempt);
       }
-      throw new Error(`send failed: ${lastRes?.data?.error || (lastRes?.data?.ok ? 'send_not_confirmed' : lastRes?.status)}`);
+      const cause = lastRes?.data?.error || (lastRes?.data?.ok ? 'send_not_confirmed' : lastRes?.status);
+      const error = new Error(`send failed: ${cause}`);
+      error.fileDeliveryDiagnostic = deliveryDiagnostic('submit', lastRes?.status, cause);
+      if (path === '/push' && lastRes?.status === 409 && ['file_context_unverified', 'binding_scope_changed', 'not_logged_in'].includes(cause)) {
+        error.fileWasNotSubmitted = true; // the guarded relay checked before iLink
+      }
+      throw error;
     };
 
     const textChunks = reply.text ? splitLongText(reply.text, MAX_REPLY_CHARS) : [];
     let lastResult = null;
     const sentChunks = [];
+
+    if (guarded) {
+      const media = [...provided, ...items];
+      const pushFilePart = (part) => sendWithConfirm({
+        to_user_id: msg.from_user_id, file_push_scope: fileScope, ...part,
+      }, 0, '/push');
+      try {
+        // Start on the same route as a successful manual send; never retry through /send.
+        for (const item of media) {
+          lastResult = await pushFilePart({ items: [item] });
+          sentChunks.push({ message_id: lastResult.message_id, text: '' });
+        }
+      } catch (error) {
+        if (sentChunks.length) error.fileWasNotSubmitted = false;
+        error.sent_chunks = sentChunks;
+        throw error;
+      }
+      // Captions are separate (like the official client). A caption error cannot
+      // erase an already-confirmed attachment or cause it to be sent again.
+      for (const text of textChunks) {
+        try {
+          const result = await pushFilePart({ text });
+          sentChunks.push({ message_id: result.message_id, text });
+        } catch (error) {
+          logFileDeliveryFailure({ state: 'caption_not_confirmed', diagnostic: error.fileDeliveryDiagnostic }, log);
+          break;
+        }
+      }
+      return { ...lastResult, sent_chunks: sentChunks };
+    }
 
     if (textChunks.length > 1) {
       for (let i = 0; i < textChunks.length; i++) {
@@ -664,7 +771,7 @@ async function main() {
               video_item: reply.video_item,
               items: items.length ? items : undefined,
             } : {}),
-          });
+          }, retries);
           lastResult = data;
           sentChunks.push({ message_id: data.message_id, text: textChunks[i] });
         } catch (err) {
@@ -707,15 +814,15 @@ async function main() {
   // Short-timeout peek poll (~1s) prevents a 35s long-poll stall before every
   // reply while still catching messages sent while the AI was thinking.
   const recheckNewer = ENABLE_PRE_SEND_RECHECK
-    ? async (fromUserId) => {
+    ? async (fromUserId, fileScope) => {
       const collect = () => {
         const fromSame = [];
         const kept = [];
         let sawCommand = false;
         for (const m of pending) {
-          if (m.from_user_id !== fromUserId) { kept.push(m); continue; }
+          if (m.from_user_id !== fromUserId || !sameFileConversation(m.file_push_scope, fileScope)) { kept.push(m); continue; }
           if (processed.has(m) || aiTest?.attempted.has(m)) continue;
-          if (aiTest && isAiTestCommand(m)) sawCommand = true;
+          if ((aiTest && isAiTestCommand(m)) || (adapter.status && parseFileStatus(m))) sawCommand = true;
           if (sawCommand) kept.push(m);
           else fromSame.push(m);
         }
@@ -741,6 +848,45 @@ async function main() {
       return collect();
     }
     : null;
+
+  function lateScope(who) {
+    return who.status === 200 && who.data?.ok === true && who.data.logged_in !== false
+      && who.data.owner_user_id && who.data.bot_tail
+      ? { owner: String(who.data.owner_user_id), botTail: String(who.data.bot_tail),
+        fileBinding: who.data.file_push_binding }
+      : null;
+  }
+
+  let lateDrain = null;
+  let lateProbeAfter = 0;
+  async function drainLateFileReply() {
+    const scope = lateScope(await call('/whoami', 'GET', undefined, { signal: AbortSignal.timeout(2000) }));
+    if (!scope) { lateProbeAfter = Date.now() + 2000; return; }
+    if (stopping) return;
+    const ready = adapter.claimLateReply(scope, (from) => isAllowed(from, allowlist, scope.owner));
+    if (!ready) return;
+    const result = await adapter.attempt(ready.msg, ready.reply, sendReply);
+    if (result.state !== 'confirmed') {
+      logFileDeliveryFailure(result, log);
+    } else {
+      log('late file reply sent and confirmed');
+    }
+    const sent = result.meta;
+    for (const chunk of sent?.sent_chunks ?? (sent?.message_id != null ? [{ message_id: sent.message_id, text: ready.reply.text }] : [])) {
+      if (chunk.message_id != null) {
+        quoteIndex.record({ message_id: chunk.message_id, from_user_id: 'bot', text: chunk.text || '' });
+      }
+    }
+  }
+
+  // File replies can arrive while an idle iLink long poll is in progress.
+  // Keep a single separate drain so late replies never need another inbox event.
+  const lateTimer = ADAPTER === 'file' ? setInterval(() => {
+    if (stopping || lateDrain || Date.now() < lateProbeAfter || !adapter.hasReadyLateReply()) return;
+    lateDrain = drainLateFileReply()
+      .catch(() => { lateProbeAfter = Date.now() + 2000; log('late file reply drain failed; check the local runtime state'); })
+      .finally(() => { lateDrain = null; });
+  }, 125).unref() : null;
 
   log(`bridge started adapter=${adapter.name} -> ${RELAY_URL}`);
 
@@ -824,14 +970,29 @@ async function main() {
       const batch = [...retryQueue, ...pending];
       if (batch.length) {
         let ownerUserId = '';
+        let lateFileScope = null;
         if (!allowlist || aiTest) {
-          const who = await call('/whoami');
+          const who = await call('/whoami', 'GET', undefined, { signal: AbortSignal.timeout(2000) });
           if (who.status === 200 && who.data?.ok === true) ownerUserId = who.data.owner_user_id || '';
+          lateFileScope = lateScope(who);
         }
         retryQueue = [];
         pending = [];
-        const result = await processBatch(batch, {
-          adapter, sendReply, allowlist, ownerUserId, aiTest, sendAiTestText,
+        const ordinaryBatch = [];
+        for (const message of batch) {
+          const command = adapter.status ? parseFileStatus(message) : null;
+          if (!command) { ordinaryBatch.push(message); continue; }
+          if (message._attempts || message[replayed] || processed.has(message) || !lateFileScope
+            || message.from_user_id !== ownerUserId || !isAllowed(message.from_user_id, allowlist, ownerUserId)) continue;
+          processed.mark(message);
+          await sendAiTestText(message, adapter.status(lateFileScope, command.receipt)).catch(() => {});
+        }
+        const result = await processBatch(ordinaryBatch, {
+          adapter, sendReply, allowlist, ownerUserId, aiTest, sendAiTestText, lateFileScope,
+          onFileAccepted: (message, receipt) => {
+            if (!FILE_ACCEPT_ACK || !lateFileScope || message.from_user_id !== ownerUserId) return;
+            return sendAiTestText(message, '已接单：' + receipt + '。可用 /status ' + receipt + ' 查询。');
+          },
           // Same-batch messages already survived the quiet window together;
           // merge them even if their create_time gap exceeds the window
           // (typing a follow-up after an image routinely takes >3s).
@@ -855,6 +1016,8 @@ async function main() {
       await sleep(POLL_MS);
     }
   }
+  clearInterval(lateTimer);
+  if (lateDrain) await lateDrain;
   // Persist any remaining in-memory retry/pending messages on graceful shutdown
   // so restarts never drop unconfirmed work.
   const leftover = [...retryQueue, ...pending];

@@ -219,3 +219,69 @@ test('logout clears session, cursor and inbox', async () => {
   assert.equal(store.map.get('cursor'), undefined);
   assert.equal(store.map.get('inbox'), undefined);
 });
+
+test('guarded media and push reject an identical owner after rebind or a different recipient', async () => {
+  const bot = 'fixture-bot-a@im.bot';
+  const owner = 'fixture-owner';
+  let current = { bot_token: 'fixture-token-a', ilink_bot_id: bot, ilink_user_id: owner };
+  let updates = [];
+  let receiveCount = 0;
+  const calls = [];
+  const { relay } = makeRelay({
+    get_qrcode_status: () => ({ status: 'confirmed', ...current }),
+    getupdates: () => ({ ret: 0, msgs: updates.splice(0), get_updates_buf: 'cursor-' + ++receiveCount }),
+    sendmessage: { ret: 0, message_id: 12 },
+    getuploadurl: { ret: 0, upload_param: 'fixture' },
+  }, calls);
+  const post = (path, body) => relay.handle(req(path, { method: 'POST', body }));
+  await login(relay);
+  updates.push({ message_id: 9001, from_user_id: owner, to_user_id: bot, session_id: 'one', context_token: 'fixture-first-context' });
+  await post('/poll', {});
+  const first = (await (await relay.handle(req('/inbox?ack=1'))).json()).messages[0].file_push_scope;
+  const scope = await (await relay.handle(req('/whoami'))).json();
+  assert.match(scope.file_push_binding, /^[a-f0-9]{64}$/);
+  assert.equal(scope.file_push_binding, first.binding);
+  assert.doesNotMatch(JSON.stringify(scope), /fixture-token|fixture-first-context/);
+  assert.equal((await post('/push', { to_user_id: 'not-the-recipient', text: 'fixture', file_push_scope: first })).status, 409);
+  assert.equal(calls.filter(x => x.url.endsWith('/sendmessage')).length, 0);
+
+  // Same owner and same superficial .bot suffix, not the same authenticated session.
+  current = { ...current, bot_token: 'fixture-token-b', ilink_bot_id: 'fixture-bot-b@im.bot' };
+  await login(relay);
+  const refreshed = await (await relay.handle(req('/whoami'))).json();
+  assert.equal(refreshed.bot_tail, scope.bot_tail);
+  assert.notEqual(refreshed.file_push_binding, scope.file_push_binding);
+  const rejectedUpload = await post('/media/upload_url', { to_user_id: owner, file_push_scope: first, media_type: 3 });
+  assert.equal(rejectedUpload.status, 409);
+  assert.equal((await rejectedUpload.json()).error, 'binding_scope_changed');
+  const rejectedPush = await post('/push', { to_user_id: owner, file_push_scope: first, text: 'fixture' });
+  assert.equal(rejectedPush.status, 409);
+  assert.equal((await rejectedPush.json()).error, 'binding_scope_changed');
+  assert.equal(calls.filter(x => x.url.endsWith('/sendmessage') || x.url.endsWith('/getuploadurl')).length, 0);
+});
+
+test('guarded automatic file route never uses a cached group or unmatched context', async () => {
+  const owner = 'fixture-owner', bot = 'fixture-a@im.bot';
+  let msgs = [];
+  let cursor = 0;
+  const history = [];
+  const { relay } = makeRelay({
+    get_qrcode_status: { status: 'confirmed', bot_token: 'fixture-token', ilink_bot_id: bot, ilink_user_id: owner },
+    getupdates: () => ({ ret: 0, msgs: msgs.splice(0), get_updates_buf: 'cursor-' + ++cursor }),
+    sendmessage: { ret: 0, message_id: 30 },
+  }, history);
+  const post = (path, body) => relay.handle(req(path, { method: 'POST', body }));
+  await login(relay);
+  msgs.push({ message_id: 901, to_user_id: bot, from_user_id: owner, context_token: 'fixture-private' });
+  await post('/poll', {});
+  const proof = (await (await relay.handle(req('/inbox?ack=1'))).json()).messages[0].file_push_scope;
+  assert.ok(proof);
+  msgs.push({ message_id: 902, to_user_id: bot, from_user_id: owner, group_id: 'fixture-group', context_token: 'fixture-group' });
+  await post('/poll', {});
+  const group = (await (await relay.handle(req('/inbox?ack=1'))).json()).messages[0];
+  assert.equal(group.file_push_scope, undefined);
+  const result = await post('/push', { to_user_id: owner, file_push_scope: proof, text: 'fixture' });
+  assert.equal(result.status, 409);
+  assert.equal((await result.json()).error, 'file_context_unverified');
+  assert.equal(history.filter(x => x.url.endsWith('/sendmessage')).length, 0);
+});
