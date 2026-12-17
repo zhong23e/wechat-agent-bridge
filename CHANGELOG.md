@@ -1,5 +1,11 @@
 # Changelog / 改动清单
 
+## Unreleased / 未发布
+
+- File-mode tasks now show evidence-based progress and let the owner stop automatic delivery from the original private chat with /cancel. The bridge never reports that an external agent stopped unless it received a matching acknowledgment, and never retries a send with an unknown outcome.
+- 文件模式新增原私聊状态和取消；仅后端确认停止才显示已取消，未获发送确认的回件不自动重发。通过本地离线桥接测试和预检；本轮改动未做真实微信验收。欢迎通过 [GitHub Issues](https://github.com/zhong23e/wechat-agent-bridge/issues) 反馈，请勿上传会话文件或凭据。
+- Verified with local offline tests and preflight; no live WeChat validation for this change. Please report results via [GitHub Issues](https://github.com/zhong23e/wechat-agent-bridge/issues) without sharing sessions or credentials.
+
 ## v2.0 (package 2.0.0) / 文件回传
 
 - 普通文件任务先登记并返回任务号；主人可用 `/status` 查询。快任务短等待，未就绪的回件由后台继续处理。升级后仅用新任务验收；同时更新中转和桥，保留绑定与登录。

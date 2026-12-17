@@ -23,7 +23,7 @@ ADAPTER=file FILE_BRIDGE_DIR=./file-bridge node scripts/bridge.mjs
 - Agent 认领后写 `file-bridge/outbox/<同名>.reply.json`，内容 `{"text":"..."}`。
 - 桥前台只短等，后台继续看回件。`FILE_REPLY_TIMEOUT_MS`（默认 120 秒）加 15 分钟是同一绑定下的恢复窗口。
 - 普通附件首次发送使用已经验证的原私聊上下文；附件与说明分开，一件一次。需要同步升级桥和中转，并用升级后从原微信窗口发来的新任务验证。上下文缺失或绑定已变更时不发；无上游确认时不重发、不清理产物。
-- 主人可用 `/status` 或任务号查接单、失败、微信上游已确认或不明。详见 [Muse 接入指南第 9 节](../docs/muse-wake.md)。
+- 主人可在原绑定的原私聊用 `/status` 查进度，或用 `/cancel F-XXXXXXXXXX` 在提交前停止等待和回传。后端未确认停止时不会显示已取消。可选进度信号及重启边界见 [Muse 接入指南第 9 节](../docs/muse-wake.md#9-普通文件任务的接单与投递状态)。
 
 适合：Codex / Claude Code / Gemini 这类在本地目录里干活的 Agent，
 给它一个任务卡即可（示例见下）。

@@ -160,6 +160,7 @@ test('AI test: a message before a pending switch cannot precheck past that switc
 
 async function bridgeFixture(t, {
   messages, onPoll = () => {}, mergeWindowMs = 100, preSendRecheck = true, deepSeekFixture = false, fileReplyTimeoutMs = 3000, sendAck = null, fileAcceptAck = false, rejectUpload = false, guardedFileRelay = false, pushAck = null, realIlink = false,
+  beforeUploadReply = async () => {}, beforePushReply = async () => {},
 }) {
   const dir = mkdtempSync(join(tmpdir(), 'wechat-ai-cli-fixture-'));
   const proof = { binding: 'a'.repeat(64), conversation: 'b'.repeat(64) };
@@ -227,6 +228,7 @@ async function bridgeFixture(t, {
         ...(guardedFileRelay ? { file_push_binding: proof.binding } : {}) }; break;
       case '/media/upload_url':
         state.uploads.push(payload);
+        await beforeUploadReply(payload, state);
         if (rejectUpload) { res.statusCode = 409; reply = { ok: false, error: 'fixture_upload_refused' }; }
         else reply = { ok: true, upload_param: 'offline-fixture-upload' };
         break;
@@ -235,6 +237,7 @@ async function bridgeFixture(t, {
         assert.deepEqual(payload.file_push_scope, proof);
         assert.equal(payload.to_user_id, 'owner');
         assert.equal(payload.context_token, undefined, 'push must use the matching current address internally');
+        await beforePushReply(payload, state);
         if (typeof pushAck === 'function') {
           const ack = pushAck(payload, state);
           res.statusCode = ack.status;
@@ -277,7 +280,7 @@ async function bridgeFixture(t, {
   ].join('\n'));
   state.deepSeekRequestBodies = () => existsSync(capture)
     ? readFileSync(capture, 'utf8').trim().split('\n').map(JSON.parse) : [];
-  const child = spawn(process.execPath, ['-r', preload, fileURLToPath(new URL('../scripts/bridge.mjs', import.meta.url))], {
+  const spawnBridge = () => spawn(process.execPath, ['-r', preload, fileURLToPath(new URL('../scripts/bridge.mjs', import.meta.url))], {
     cwd: dir,
     windowsHide: true,
     env: {
@@ -309,13 +312,25 @@ async function bridgeFixture(t, {
       MERGE_WINDOW_MS: String(mergeWindowMs),
     },
   });
-  child.stdout.setEncoding('utf8').on('data', (s) => { state.stdout += s; });
-  child.stderr.setEncoding('utf8').on('data', (s) => { state.stderr += s; });
-  const closed = once(child, 'close');
-  closed.catch(() => {});
-  t.after(async () => {
+  let child = null;
+  let closed = null;
+  state.startBridge = () => {
+    assert.equal(child, null);
+    child = spawnBridge();
+    child.stdout.setEncoding('utf8').on('data', (s) => { state.stdout += s; });
+    child.stderr.setEncoding('utf8').on('data', (s) => { state.stderr += s; });
+    closed = once(child, 'close');
+    closed.catch(() => {});
+  };
+  state.stopBridge = async () => {
+    if (!child) return;
     child.kill();
     await closed.catch(() => {});
+    child = null;
+  };
+  state.startBridge();
+  t.after(async () => {
+    await state.stopBridge();
     relay.closeAllConnections?.();
     await new Promise((resolve) => relay.close(resolve));
     rmSync(dir, { recursive: true, force: true });
@@ -332,6 +347,8 @@ async function bridgeFixture(t, {
   const inbox = join(dir, 'file-fixture', 'inbox');
   const outbox = join(dir, 'file-fixture', 'outbox');
   state.inbox = inbox;
+  state.mediaUploadCount = () => existsSync(mediaCapture)
+    ? readFileSync(mediaCapture, 'utf8').trim().split('\n').length : 0;
   state.readMediaFixture = (i) => Buffer.from(JSON.parse(readFileSync(mediaCapture, 'utf8').trim().split('\n')[i]), 'base64');
   state.hasMuseInput = (id) => existsSync(join(inbox, id + '-owner.json'));
   state.replyFromMuse = async (id, expectedInput, text) => {
@@ -674,7 +691,7 @@ test('bridge does not resend an unconfirmed late reply and keeps both files', { 
 test('owner gets a durable task receipt before the worker writes a reply; /status reports confirmation', { timeout: 10000 }, async (t) => {
   const incoming = { message_id: 253, from_user_id: 'owner', text: 'prepare demo.txt',
     create_time_ms: Date.now(), context_token: 'fixture-context', item_list: [] };
-  const state = await bridgeFixture(t, { messages: [incoming], fileReplyTimeoutMs: 800, fileAcceptAck: true });
+  const state = await bridgeFixture(t, { messages: [incoming], fileReplyTimeoutMs: 800, fileAcceptAck: true, guardedFileRelay: true });
   const started = Date.now();
   await state.waitFor(() => state.sent.length > 0);
   const first = state.sent[0].text || '';
@@ -874,4 +891,93 @@ test('guarded separate sends still enforce the total attachment limit before upl
   await a.waitFor(() => a.stdout.includes('stage=prepare http=none reason=too_many_attachments'));
   assert.equal(a.uploads.length + a.sent.length + a.pushed.length, 0);
   assert.equal(existsSync(outbox), true);
+});
+
+
+async function fileTaskId(state) {
+  await state.waitFor(() => state.sent.some(x => /已接单：F-/.test(x.text)));
+  return state.sent.find(x => /已接单：F-/.test(x.text)).text.match(/F-[A-F0-9]{10}/)[0];
+}
+
+function writeArtifact(state, id, name) {
+  const artifact = join(state.inbox, '..', name);
+  const outbox = join(state.inbox, '..', 'outbox', id + '-owner.reply.json');
+  writeFileSync(artifact, 'offline synthetic body');
+  writeFileAtomic(outbox, JSON.stringify({ file_path: artifact, file_name: name }));
+  return outbox;
+}
+
+test('real bridge CLI accepts only the original private chat cancel and can stop a pending upload before send', { timeout: 12000 }, async t => {
+  let unhold;
+  const gate = new Promise(resolve => { unhold = resolve; });
+  const state = await bridgeFixture(t, {
+    messages: [message(910, 'offline long task')], fileAcceptAck: true,
+    guardedFileRelay: true, beforeUploadReply() { return gate; },
+  });
+  try {
+    const id = await fileTaskId(state);
+    const output = writeArtifact(state, 910, 'fixture-cancel-during-upload.txt');
+    await state.waitFor(() => state.uploads.length === 1);
+    state.incoming.push(message(911, '/cancel ' + id, 'guest'));
+    state.incoming.push({ ...message(912, '/cancel ' + id), file_push_scope: {
+      ...state.proof, conversation: 'c'.repeat(64),
+    } });
+    await state.waitFor(() => state.sent.some(x => /没有找到/.test(x.text)));
+    assert.ok(state.sent.every(x => x.to_user_id === 'owner'));
+    assert.ok(state.sent.every(x => !/已停止等待/.test(x.text)));
+    state.incoming.push(message(913, '/cancel ' + id));
+    await state.waitFor(() => state.sent.some(x => /已停止等待.*可能仍在执行/.test(x.text)));
+    unhold();
+    await state.waitFor(() => !existsSync(join(state.inbox, '910-owner.json')));
+    await delay(350);
+    assert.equal(state.pushed.length, 0);
+    assert.equal(state.mediaUploadCount(), 0, 'no CDN upload starts after cancel if the upload URL was still pending');
+    assert.equal(existsSync(output), true);
+    assert.equal(existsSync(join(state.inbox, '913-owner.json')), false, 'control must not reach Muse inbox');
+    state.incoming.push(message(914, '/status ' + id));
+    await state.waitFor(() => state.sent.filter(x => /已停止等待/.test(x.text)).length === 2);
+  } finally { unhold(); }
+});
+
+test('real bridge CLI records the submission boundary and survives a crash without a resend', { timeout: 14000 }, async t => {
+  let unhold;
+  const gate = new Promise(resolve => { unhold = resolve; });
+  const state = await bridgeFixture(t, {
+    messages: [message(920, 'offline interrupted submission')], fileAcceptAck: true,
+    guardedFileRelay: true, beforePushReply() { return gate; },
+  });
+  try {
+    const id = await fileTaskId(state);
+    const output = writeArtifact(state, 920, 'fixture-interrupted.txt');
+    await state.waitFor(() => state.pushed.length === 1);
+    state.incoming.push(message(921, '/cancel ' + id));
+    await state.waitFor(() => state.sent.some(x => /已开始向微信提交.*不能撤回/.test(x.text)));
+    await state.stopBridge();
+    unhold();
+    state.startBridge();
+    state.incoming.push(message(922, '/status ' + id));
+    await state.waitFor(() => state.sent.some(x => /发送结果不明.*不自动重发/.test(x.text)));
+    await delay(400);
+    assert.equal(state.pushed.length, 1);
+    assert.equal(state.uploads.length, 1);
+    assert.equal(existsSync(output), true);
+  } finally { unhold(); }
+});
+
+test('real bridge CLI picks up output written while offline, then does not replay a confirmed delivery on restart', { timeout: 14000 }, async t => {
+  const state = await bridgeFixture(t, {
+    messages: [message(930, 'offline producer-style file task')], fileAcceptAck: true,
+    guardedFileRelay: true,
+  });
+  const id = await fileTaskId(state);
+  await state.stopBridge();
+  const output = writeArtifact(state, 930, 'fixture-completed-offline.txt');
+  state.startBridge();
+  await state.waitFor(() => state.pushed.length === 1 && !existsSync(output));
+  await state.stopBridge();
+  state.startBridge();
+  state.incoming.push(message(931, '/status ' + id));
+  await state.waitFor(() => state.sent.some(x => /已完成.*微信上游已确认/.test(x.text)));
+  assert.equal(state.pushed.length, 1);
+  assert.equal(state.uploads.length, 1);
 });

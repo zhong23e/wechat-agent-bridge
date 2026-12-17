@@ -25,7 +25,7 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileReplyTimedOut } from '../adapters/file-inbox.mjs';
-import { createDurableFileInboxAdapter, parseFileStatus } from '../adapters/durable-file-inbox.mjs';
+import { createDurableFileInboxAdapter, parseFileControl } from '../adapters/durable-file-inbox.mjs';
 import { createWebhookAdapter } from '../adapters/webhook.mjs';
 import { createMuseAdapter } from '../adapters/muse.mjs';
 import { createDeepSeekPilot } from '../adapters/deepseek-pilot.mjs';
@@ -257,7 +257,7 @@ async function processAiTestBatch(messages, options) {
   async function flush(beforeSwitch = false) {
     if (!ordinary.length) return;
     const normal = await processBatch(ordinary, {
-      ...options, aiTest: null,
+      ...options, aiTest: null, preserveProbeTextOrder: beforeSwitch,
       // Don't leap over an already-collected switch while replying to an older message.
       recheckNewer: beforeSwitch && recheckNewer
         ? (sender) => sender === ownerUserId ? [] : recheckNewer(sender)
@@ -295,7 +295,7 @@ async function processAiTestBatch(messages, options) {
 // One batch through whitelist -> dedupe -> merge -> quote enrich -> typing ->
 // adapter -> pre-send recheck -> reply -> mark processed (or retry/dead-letter).
 function logFileDeliveryFailure(result, log) {
-  if (!result.state || result.state === 'confirmed') return;
+  if (!result.state || ['confirmed', 'stopped', 'canceled'].includes(result.state)) return;
   const { stage, http, reason } = result.diagnostic ?? { stage: 'state', http: 0, reason: 'unclassified' };
   log('durable file delivery ' + result.state + '; no automatic resend'
     + ' stage=' + stage + ' http=' + (http || 'none') + ' reason=' + reason);
@@ -309,6 +309,8 @@ export async function processBatch(messages, options = {}) {
     prepareMessage = null, typingStart = null, typingStop = null,
     recheckNewer = null, maxRechecks = 2, log = () => {},
     aiTest = null, sendAiTestText = null, lateFileScope = null, onFileAccepted = null,
+    backgroundFileDelivery = false, preserveProbeTextOrder = false, directTextLimit = 1800,
+    queuedProbeAfter = null,
   } = options;
   if (aiTest) return processAiTestBatch(messages, {
     ...options, aiTest, ownerUserId, allowlist, processed, sendAiTestText, log, recheckNewer,
@@ -390,7 +392,12 @@ export async function processBatch(messages, options = {}) {
         if (!adapter.attempt) await stopTyping;
       }
 
-      if (reply?.[fileReplyTimedOut]) {
+      // Keep the established ordering of an already-ready, single text
+      // bubble before a queued model probe. Every media transfer and every
+      // delayed result still goes through the non-blocking file drain.
+      const orderedText = (preserveProbeTextOrder || queuedProbeAfter?.(current)) && typeof reply?.text === 'string'
+        && reply.text.length <= directTextLimit && Object.keys(reply).every(k => k === 'text' || reply[k] == null);
+      if (reply?.[fileReplyTimedOut] || (backgroundFileDelivery && adapter.attempt && hasReplyContent(reply) && !orderedText)) {
         adapter.deferLateReply(current, lateFileScope);
       } else if (hasReplyContent(reply)) {
         const result = adapter.attempt ? await adapter.attempt(current, reply, sendReply) : { meta: await sendReply(current, reply) };
@@ -571,11 +578,11 @@ async function main() {
     return { status: res.status, data };
   }
 
-  async function sendAiTestText(msg, text) {
+  async function sendAiTestText(msg, text, { signal } = {}) {
     // One text bubble, one request. Do not retry an ambiguous receipt or chunk it.
     const res = await call('/send', 'POST', {
       to_user_id: msg.from_user_id, context_token: msg.context_token, text,
-    });
+    }, { signal });
     return res.status === 200 ? res.data : null;
   }
 
@@ -633,7 +640,7 @@ async function main() {
     return { stage, http, reason };
   }
 
-  async function sendReply(msg, reply, { retries, beforeSend, fileBinding } = {}) {
+  async function sendReply(msg, reply, { retries, beforePrepare, beforeSend, fileBinding } = {}) {
     if (replyHasVoice(reply)) {
       throw new Error('voice_not_supported');
     }
@@ -657,15 +664,24 @@ async function main() {
       error.fileDeliveryDiagnostic = deliveryDiagnostic('prepare', 0, 'file_context_unverified');
       throw error;
     }
-    const requestUpload = guarded
-      ? (data) => requestUploadUrl({ ...data, file_push_scope: fileScope })
-      : requestUploadUrl;
+    const uploadOptions = guarded ? {
+      requestUploadUrl(data) {
+        beforePrepare?.();
+        return requestUploadUrl({ ...data, file_push_scope: fileScope });
+      },
+      fetchImpl(url, options) {
+        // A CDN transfer already in flight cannot be unsent. Do not start
+        // another one when a cancellation won while obtaining its URL.
+        beforePrepare?.();
+        return fetch(url, options);
+      },
+    } : { requestUploadUrl };
     if (reply.image_path) {
       const uploaded = await uploadMedia({
         kind: 'image',
         filePath: reply.image_path,
         toUserId: msg.from_user_id,
-        requestUploadUrl: requestUpload,
+        ...uploadOptions,
       });
       items.push(uploaded.item);
     }
@@ -675,7 +691,7 @@ async function main() {
         filePath: reply.file_path,
         fileName: reply.file_name || basename(reply.file_path),
         toUserId: msg.from_user_id,
-        requestUploadUrl: requestUpload,
+        ...uploadOptions,
       });
       items.push(uploaded.item);
     }
@@ -685,7 +701,7 @@ async function main() {
         filePath: reply.video_path,
         playLength: reply.play_length,
         toUserId: msg.from_user_id,
-        requestUploadUrl: requestUpload,
+        ...uploadOptions,
       });
       items.push(uploaded.item);
     }
@@ -693,10 +709,21 @@ async function main() {
     const sendWithConfirm = async (payload, retries = 2, path = '/send') => {
       let lastRes = null;
       for (let attempt = 0; attempt <= retries; attempt++) {
-        beforeSend?.();
+        if (beforeSend) {
+          // There must be no await between the durable submission marker and
+          // starting the HTTP request. Commands known to this process first
+          // can still stop delivery; later commands cannot retract it.
+          let barrier;
+          do {
+            barrier = fileControlBarrier;
+            await barrier;
+          } while (barrier !== fileControlBarrier);
+          beforeSend();
+        }
         let res;
         try {
-          res = await call(path, 'POST', payload);
+          res = await call(path, 'POST', payload,
+            beforeSend ? { signal: AbortSignal.timeout(30_000) } : undefined);
         } catch (error) {
           error.fileDeliveryDiagnostic = {
             stage: 'submit', http: 0,
@@ -807,6 +834,48 @@ async function main() {
   let retryQueue = [];
   let pendingSince = 0;
   let pollHealthy = false;
+  let fileControlBarrier = Promise.resolve();
+  let fileControlOutput = Promise.resolve();
+
+  function handleFileControls(controls) {
+    if (!controls.length) return fileControlBarrier;
+    const action = fileControlBarrier.then(async () => {
+      const scope = lateScope(await call('/whoami', 'GET', undefined, { signal: AbortSignal.timeout(2000) }));
+      if (!scope || stopping) return;
+      for (const [message, command] of controls) {
+        if (message._attempts || message[replayed] || processed.has(message)
+          || message.from_user_id !== scope.owner || !isAllowed(message.from_user_id, allowlist, scope.owner)) continue;
+        const text = command.kind === 'cancel'
+          ? adapter.cancel(scope, command.receipt, message)
+          : adapter.status(scope, command.receipt, message);
+        processed.mark(message);
+        // A stalled control reply must never hold the actual state change
+        // hostage. Replies stay ordered and are not retried on uncertainty.
+        fileControlOutput = fileControlOutput.then(() => sendAiTestText(message, text,
+          { signal: AbortSignal.timeout(2500) })).catch(() => {});
+      }
+    });
+    fileControlBarrier = action.catch(() => { log('file control failed; check the local relay or task journal'); });
+    return fileControlBarrier;
+  }
+
+  async function acceptInbound(messages) {
+    const controls = [];
+    const ordinary = [];
+    for (const m of messages) {
+      const cmd = adapter.cancel ? parseFileControl(m) : null;
+      if (cmd) controls.push([m, cmd]);
+      else ordinary.push(m);
+    }
+    if (ordinary.length) {
+      pendingSince = Date.now();
+      for (const m of ordinary) m[queuedAt] = pendingSince;
+      pending.push(...ordinary);
+    }
+    await handleFileControls(controls);
+    return controls;
+  }
+
   const mergeWaitMs = () => pending.length && !retryQueue.length && MERGE_WINDOW_MS > 0
     ? Math.max(0, pendingSince + MERGE_WINDOW_MS - Date.now())
     : 0;
@@ -822,7 +891,7 @@ async function main() {
         for (const m of pending) {
           if (m.from_user_id !== fromUserId || !sameFileConversation(m.file_push_scope, fileScope)) { kept.push(m); continue; }
           if (processed.has(m) || aiTest?.attempted.has(m)) continue;
-          if ((aiTest && isAiTestCommand(m)) || (adapter.status && parseFileStatus(m))) sawCommand = true;
+          if ((aiTest && isAiTestCommand(m)) || (adapter.cancel && parseFileControl(m))) sawCommand = true;
           if (sawCommand) kept.push(m);
           else fromSame.push(m);
         }
@@ -839,11 +908,10 @@ async function main() {
       if (p.data?.ok && (p.data.received > 0 || p.data.inbox_size > 0)) {
         const ib = await call('/inbox?ack=1');
         const incoming = ib.data?.messages ?? [];
-        if (incoming.length) {
-          pendingSince = Date.now();
-          for (const m of incoming) m[queuedAt] = pendingSince;
-          pending.push(...incoming);
-        }
+        const controls = await acceptInbound(incoming);
+        // Ordinary messages after a control boundary are dispatched as a
+        // new task, never appended to a canceled request.
+        if (controls.some(([m]) => m.from_user_id === fromUserId && sameFileConversation(m.file_push_scope, fileScope))) return [];
       }
       return collect();
     }
@@ -872,9 +940,13 @@ async function main() {
       log('late file reply sent and confirmed');
     }
     const sent = result.meta;
-    for (const chunk of sent?.sent_chunks ?? (sent?.message_id != null ? [{ message_id: sent.message_id, text: ready.reply.text }] : [])) {
+    const chunks = sent?.sent_chunks ?? (sent?.message_id != null ? [{ message_id: sent.message_id, text: ready.reply.text }] : []);
+    const mediaNames = [ready.reply.file_name || ready.reply.image_path || ready.reply.file_path || ready.reply.video_path]
+      .filter(Boolean).map(p => basename(String(p)));
+    for (const [i, chunk] of chunks.entries()) {
       if (chunk.message_id != null) {
-        quoteIndex.record({ message_id: chunk.message_id, from_user_id: 'bot', text: chunk.text || '' });
+        quoteIndex.record({ message_id: chunk.message_id, from_user_id: 'bot', text: chunk.text || '',
+          media_names: i === chunks.length - 1 ? mediaNames : [] });
       }
     }
   }
@@ -945,11 +1017,7 @@ async function main() {
         // batch instead of dispatching the image alone. Real-device find
         // 2026-12-17: fixed window split an instant image+text pair into
         // two replies and the second lost the image context.
-        if (fresh.length) {
-          pendingSince = Date.now();
-          for (const m of fresh) m[queuedAt] = pendingSince;
-          pending.push(...fresh);
-        }
+        if (fresh.length) await acceptInbound(fresh);
 
         // Drain .requeue.json only once polling is healthy and ready to dispatch.
         const requeued = requeueStore.drain();
@@ -971,27 +1039,27 @@ async function main() {
       if (batch.length) {
         let ownerUserId = '';
         let lateFileScope = null;
-        if (!allowlist || aiTest) {
+        if (!allowlist || aiTest || adapter.cancel) {
           const who = await call('/whoami', 'GET', undefined, { signal: AbortSignal.timeout(2000) });
           if (who.status === 200 && who.data?.ok === true) ownerUserId = who.data.owner_user_id || '';
           lateFileScope = lateScope(who);
         }
         retryQueue = [];
         pending = [];
-        const ordinaryBatch = [];
-        for (const message of batch) {
-          const command = adapter.status ? parseFileStatus(message) : null;
-          if (!command) { ordinaryBatch.push(message); continue; }
-          if (message._attempts || message[replayed] || processed.has(message) || !lateFileScope
-            || message.from_user_id !== ownerUserId || !isAllowed(message.from_user_id, allowlist, ownerUserId)) continue;
-          processed.mark(message);
-          await sendAiTestText(message, adapter.status(lateFileScope, command.receipt)).catch(() => {});
-        }
+        // Control commands are handled as soon as they are fetched, never
+        // exposed to the agent or reissued from old retry files.
+        const ordinaryBatch = adapter.cancel ? batch.filter(m => !parseFileControl(m)) : batch;
         const result = await processBatch(ordinaryBatch, {
           adapter, sendReply, allowlist, ownerUserId, aiTest, sendAiTestText, lateFileScope,
+          backgroundFileDelivery: Boolean(adapter.attempt), directTextLimit: MAX_REPLY_CHARS,
+          queuedProbeAfter: message => Boolean(aiTest && message.from_user_id === ownerUserId
+            && pending.some(m => m.from_user_id === ownerUserId && isAiTestCommand(m) && !processed.has(m)
+              && sameFileConversation(m.file_push_scope, message.file_push_scope))),
           onFileAccepted: (message, receipt) => {
             if (!FILE_ACCEPT_ACK || !lateFileScope || message.from_user_id !== ownerUserId) return;
-            return sendAiTestText(message, '已接单：' + receipt + '。可用 /status ' + receipt + ' 查询。');
+            const verified = lateFileScope.fileBinding && message.file_push_scope?.binding === lateFileScope.fileBinding;
+            const text = '已接单：' + receipt + '。' + (verified ? '可用 /status ' + receipt + ' 查询。' : '');
+            return sendAiTestText(message, text, { signal: AbortSignal.timeout(2500) });
           },
           // Same-batch messages already survived the quiet window together;
           // merge them even if their create_time gap exceeds the window

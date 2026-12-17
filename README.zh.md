@@ -35,6 +35,10 @@
 
 ## 快速开始
 
+**让 Agent 帮你安装？复制这句话：**
+
+> 请从 https://github.com/zhong23e/wechat-agent-bridge 获取稳定版，按 AGENTS.md 和快速开始预检、运行向导并接好我现有的 Agent；二维码准备好后等我亲自用微信扫码、确认并给机器人发测试消息；如果没回包，请检查中转、登录和后端，告诉我具体卡在哪一步。
+
 **准备：** 安装 [Node.js 24 LTS](https://nodejs.org/)，用 `node -v` 检查。CLI 最低接受 Node.js 18，但新装请用仍受维护的 LTS。不需要安装第三方 npm 运行时依赖。
 
 **1. 获取稳定版源码。** 从 [v2.0 发布页](https://github.com/zhong23e/wechat-agent-bridge/releases/tag/v2.0)下载[源码 ZIP](https://github.com/zhong23e/wechat-agent-bridge/archive/refs/tags/v2.0.zip)并解压，在终端进入有 `package.json` 的文件夹。装了 Git 也可以：

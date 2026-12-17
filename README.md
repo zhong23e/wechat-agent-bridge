@@ -35,6 +35,10 @@ New file-mode requests receive a task ID. The owner can check a task with `/stat
 
 ## Quick start
 
+**Using an agent to set up? Copy this prompt:**
+
+> Get the stable release from https://github.com/zhong23e/wechat-agent-bridge, follow AGENTS.md and Quick start to run the preflight checks, start the wizard, and connect my existing agent, then wait for me to scan the QR code, confirm in WeChat, and send the test message myself; if no reply arrives, check the relay, login, and backend and tell me exactly where it got stuck.
+
 **Prerequisite:** Install [Node.js 24 LTS](https://nodejs.org/) and check `node -v`. The CLI’s minimum is Node.js 18, but use a maintained LTS for a new installation. There are no npm runtime dependencies to install.
 
 **1. Get the stable source.** [Download the v2.0 ZIP](https://github.com/zhong23e/wechat-agent-bridge/archive/refs/tags/v2.0.zip) from [Releases](https://github.com/zhong23e/wechat-agent-bridge/releases/tag/v2.0), extract it, and open the extracted folder containing `package.json` in your terminal. Or clone the same release:

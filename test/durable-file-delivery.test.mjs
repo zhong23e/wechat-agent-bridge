@@ -3,14 +3,17 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { createDurableFileInboxAdapter, parseFileStatus } from '../adapters/durable-file-inbox.mjs';
+import { createDurableFileInboxAdapter, parseFileStatus, parseFileControl } from '../adapters/durable-file-inbox.mjs';
 import { fileReplyTimedOut } from '../adapters/file-inbox.mjs';
 import { processBatch } from '../scripts/bridge.mjs';
 
-const scope = { owner: 'owner', botTail: 'bot1' };
+const proof = { binding: 'a'.repeat(64), conversation: 'b'.repeat(64) };
+const scope = { owner: 'owner', botTail: 'bot1', fileBinding: proof.binding };
+const ownerMsg = { from_user_id: 'owner', file_push_scope: proof };
 const msg = (id, who = 'owner') => ({
   message_id: id, from_user_id: who, text: 'fixture task',
   context_token: 'local fixture only', create_time_ms: 1700000000000 + id, item_list: [],
+  file_push_scope: proof,
 });
 function fixture(t, config = {}) {
   const base = resolve(tmpdir());
@@ -22,7 +25,17 @@ function fixture(t, config = {}) {
   const inbox = id => join(directory, 'inbox', id + '-owner.json');
   const outbox = id => join(directory, 'outbox', id + '-owner.reply.json');
   const writeReply = id => writeFileSync(outbox(id), '{"text":"fixture reply"}');
-  return { journalDir, open, inbox, outbox, writeReply };
+  const index = join(journalDir, 'index.json');
+  const modify = (id, fn) => {
+    const records = JSON.parse(readFileSync(index, 'utf8'));
+    const record = records.find(x => x.id === id + '-owner');
+    fn(record);
+    writeFileSync(index, JSON.stringify(records));
+  };
+  const progress = id => join(directory, 'outbox', id + '-owner.progress.json');
+  const cancel = id => join(directory, 'control', id + '-owner.cancel.json');
+  const staged = id => join(directory, '.inbox-stage', id + '-owner.stage');
+  return { journalDir, open, inbox, outbox, writeReply, modify, progress, cancel, staged };
 }
 
 async function accept(a, m, s = scope) {
@@ -33,14 +46,16 @@ async function accept(a, m, s = scope) {
   return receipt;
 }
 
-test('accepted file task restores missing public inbox after restart and sends one confirmed reply', async (t) => {
+test('a staged, never-renamed request is safely published after restart and sends one confirmed reply', async (t) => {
   const f = fixture(t);
   const m = msg(1);
   const first = f.open();
   const receipt = await accept(first, m);
   const metadata = readFileSync(join(f.journalDir,'index.json'), 'utf8');
   assert.doesNotMatch(metadata, /fixture task|local fixture only/);
+  writeFileSync(f.staged(1), readFileSync(f.inbox(1)));
   unlinkSync(f.inbox(1));
+  f.modify(1, job => { job.publication = 'staged'; });
   const r = f.open();
   assert.equal(r.hasReadyLateReply(), true);
   assert.equal(r.claimLateReply(scope, () => true), null);
@@ -136,4 +151,155 @@ test('durable media is not ready while the original file is still growing', asyn
   current += 31;
   assert.equal(a.hasReadyLateReply(), true);
   assert.equal(a.claimLateReply(scope, () => true).reply.file_path, artifact);
+});
+
+test('received outbox is recovered without re-offering an already published or old request', async (t) => {
+  const f = fixture(t);
+  const a = f.open();
+  const oldReceipt = await accept(a, msg(10));
+  await accept(a, msg(11));
+  f.modify(11, job => { delete job.publication; delete job.conversation; });
+  unlinkSync(f.inbox(10));
+  unlinkSync(f.inbox(11)); // A legacy producer may have already claimed both.
+  const reopened = f.open();
+  assert.equal(reopened.hasReadyLateReply(), false);
+  assert.equal(reopened.claimLateReply(scope, () => true), null);
+  for (const id of [10, 11]) {
+    f.writeReply(id);
+    const work = reopened.claimLateReply(scope, () => true);
+    assert.equal(work.msg.message_id, id);
+    assert.equal(existsSync(f.inbox(id)), false);
+    const result = await reopened.attempt(work.msg, work.reply, async (_m, _r, ctl) => {
+      ctl.beforeSend(); return { ok: true, message_id: id + 100 };
+    });
+    assert.equal(result.state, 'confirmed');
+  }
+  assert.match(reopened.status(scope, oldReceipt, ownerMsg), /已完成/);
+});
+
+test('restart can also recover a job journaled before staging and will not replay a claimed input', async (t) => {
+  const f = fixture(t);
+  await accept(f.open(), msg(12));
+  f.modify(12, job => { job.publication = 'new'; });
+  unlinkSync(f.inbox(12));
+  const r = f.open();
+  assert.equal(r.hasReadyLateReply(), true);
+  assert.equal(r.claimLateReply(scope, () => true), null);
+  assert.equal(existsSync(f.inbox(12)), true);
+  unlinkSync(f.inbox(12));
+  assert.equal(f.open().hasReadyLateReply(), false);
+});
+
+test('file lifecycle only reports running on correlated producer evidence and only cancels on matched stop ack', async (t) => {
+  const f = fixture(t);
+  const a = f.open();
+  const receipt = await accept(a, msg(13));
+  const task = JSON.parse(readFileSync(f.inbox(13), 'utf8')).file_task;
+  assert.equal(task.receipt, receipt);
+  assert.match(a.status(scope, receipt, ownerMsg), /已接单/);
+  writeFileSync(f.progress(13), JSON.stringify({ receipt, job_token: 'other', state: 'running' }));
+  assert.doesNotMatch(a.status(scope, receipt, ownerMsg), /执行中/);
+  writeFileSync(f.progress(13), JSON.stringify({ ...task, state: 'running' }));
+  assert.match(a.status(scope, receipt, ownerMsg), /后端已报告开始/);
+  assert.match(a.cancel(scope, receipt, ownerMsg), /可能仍在执行/);
+  assert.equal(existsSync(f.inbox(13)), false);
+  const stop = JSON.parse(readFileSync(f.cancel(13), 'utf8'));
+  writeFileSync(f.progress(13), JSON.stringify({ ...task, state: 'canceled', cancel_id: 'wrong-stop' }));
+  assert.match(f.open().status(scope, receipt, ownerMsg), /已停止等待/);
+  assert.deepEqual(JSON.parse(readFileSync(f.cancel(13), 'utf8')), stop);
+  writeFileSync(f.progress(13), JSON.stringify({ ...stop, state: 'canceled' }));
+  f.writeReply(13);
+  assert.match(f.open().status(scope, receipt, ownerMsg), /后端确认已停止/);
+  assert.equal(f.open().claimLateReply(scope, () => true), null);
+  assert.equal(existsSync(f.outbox(13)), true);
+});
+
+test('owner commands require the exact original private chat and binding; malformed cancel stays inert', async (t) => {
+  const f = fixture(t);
+  const a = f.open();
+  const receipt = await accept(a, msg(14));
+  for (const denied of [
+    { ...ownerMsg, from_user_id: 'guest' },
+    { from_user_id: 'owner' },
+    { ...ownerMsg, file_push_scope: { ...proof, conversation: 'c'.repeat(64) } },
+  ]) {
+    assert.doesNotMatch(a.status(scope, receipt, denied), /已接单/);
+    assert.doesNotMatch(a.cancel(scope, receipt, denied), /已停止等待/);
+  }
+  assert.doesNotMatch(a.cancel({ ...scope, fileBinding: 'd'.repeat(64) }, receipt, ownerMsg), /已停止等待/);
+  assert.equal(existsSync(f.cancel(14)), false);
+  assert.deepEqual(parseFileControl({ text: '/cancel ' + receipt.toLowerCase() }), { kind: 'cancel', receipt });
+  assert.deepEqual(parseFileControl({ text: '/cancel wrong' }), { kind: 'cancel', receipt: '' });
+  assert.equal(parseFileControl({ text: '/cancel ' + receipt, quoted_message: { text: 'quote' } }), null);
+  assert.equal(parseFileControl({ text: '/cancel ' + receipt, item_list: [{ type: 4 }] }), null);
+  assert.doesNotMatch(a.cancel(scope, '', ownerMsg), /已停止等待/);
+  assert.match(a.status(scope, receipt, ownerMsg), /已接单/);
+});
+
+test('an ordinary path after stop is never submitted even if media preparation already started', async (t) => {
+  const f = fixture(t);
+  const a = f.open();
+  const receipt = await accept(a, msg(15));
+  f.writeReply(15);
+  const work = a.claimLateReply(scope, () => true);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const sending = a.attempt(work.msg, work.reply, async (_m, _r, { beforeSend }) => {
+    await gate;
+    beforeSend();
+    assert.fail('cancel occurred before the submission marker');
+  });
+  assert.match(a.status(scope, receipt, ownerMsg), /尚未提交/);
+  assert.match(a.cancel(scope, receipt, ownerMsg), /已停止等待/);
+  release();
+  assert.equal((await sending).state, 'stopped');
+  assert.equal(f.open().claimLateReply(scope, () => true), null);
+  assert.equal(existsSync(f.outbox(15)), true);
+});
+
+test('after submission starts, cancel cannot retract it and missing confirmation remains unknown', async (t) => {
+  const f = fixture(t);
+  const a = f.open();
+  const receipt = await accept(a, msg(16));
+  f.writeReply(16);
+  const work = a.claimLateReply(scope, () => true);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const sending = a.attempt(work.msg, work.reply, async (_m, _r, { beforeSend }) => {
+    beforeSend();
+    await gate;
+    return { ok: true };
+  });
+  assert.match(a.status(scope, receipt, ownerMsg), /已开始向微信提交/);
+  assert.match(a.cancel(scope, receipt, ownerMsg), /不能撤回/);
+  assert.equal(existsSync(f.cancel(16)), false);
+  release();
+  assert.equal((await sending).state, 'unknown');
+  const reopened = f.open();
+  assert.match(reopened.cancel(scope, receipt, ownerMsg), /发送结果不明/);
+  assert.equal(reopened.claimLateReply(scope, () => true), null);
+  assert.equal(existsSync(f.outbox(16)), true);
+});
+
+test('producer failure and prior unknown or confirmed results cannot cause another send', async (t) => {
+  const f = fixture(t);
+  const a = f.open();
+  const receipt = await accept(a, msg(17));
+  const task = JSON.parse(readFileSync(f.inbox(17), 'utf8')).file_task;
+  writeFileSync(f.progress(17), JSON.stringify({ ...task, state: 'failed' }));
+  f.writeReply(17);
+  assert.equal(a.claimLateReply(scope, () => true), null);
+  assert.match(a.status(scope, receipt, ownerMsg), /已明确失败/);
+  assert.match(a.cancel(scope, receipt, ownerMsg), /已明确失败/);
+});
+
+test('a leftover result with a reused ID is not mistaken for a new task’s output', async (t) => {
+  const f = fixture(t);
+  const a = f.open();
+  f.writeReply(18);
+  const receipt = await accept(a, msg(18));
+  assert.equal(f.open().claimLateReply(scope, () => true), null);
+  assert.match(a.status(scope, receipt, ownerMsg), /等待后端回件/);
+  writeFileSync(f.outbox(18), '{"text":"newly produced, same task slot"}');
+  assert.equal(f.open().claimLateReply(scope, () => true).reply.text, 'newly produced, same task slot');
 });
