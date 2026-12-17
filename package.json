@@ -1,16 +1,27 @@
 {
   "name": "wechat-agent-bridge",
-  "version": "1.1.0",
-  "description": "全 AI 通用微信桥：双后端 iLink 中转 + 文件/webhook/Muse 适配层，任意 Agent 接入微信 ClawBot",
+  "version": "1.5.0",
+  "description": "全 AI 通用微信桥：双后端 iLink 中转 + AES-128-ECB 全媒体收发 + 多账号隔离 + MCP/file/webhook/Muse 适配层 + 一键部署",
   "type": "module",
   "private": true,
   "license": "MIT",
   "scripts": {
     "test": "node --test",
     "start": "node src/local-relay.mjs",
-    "bridge": "node scripts/bridge.mjs"
+    "bridge": "node scripts/bridge.mjs",
+    "mcp": "node adapters/mcp-server.mjs",
+    "setup": "node scripts/setup.mjs",
+    "preflight": "node scripts/setup.mjs preflight",
+    "health": "node scripts/setup.mjs status",
+    "login": "node scripts/setup.mjs login",
+    "whitelist": "node scripts/setup.mjs whitelist",
+    "approve": "node scripts/setup.mjs approve",
+    "bindings": "node scripts/setup.mjs bindings",
+    "prune-media": "node scripts/setup.mjs prune-media",
+    "requeue": "node scripts/setup.mjs requeue",
+    "send-media": "node scripts/media-cli.mjs send"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=18"
   }
 }

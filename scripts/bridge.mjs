@@ -1,43 +1,54 @@
 // bridge.mjs — universal bridge: relay -> adapter -> reply.
-// Any AI agent plugs in through one of three adapters (ADAPTER env):
+// Any AI agent plugs in through one of the adapters:
 //   file    inbox/*.json + outbox/*.reply.json (any file-capable agent)
 //   webhook POST to WEBHOOK_URL with HMAC signature
 //   muse    .inbox-seen.jsonl (original Muse keeper loop)
+//   (or run adapters/mcp-server.mjs directly for MCP-capable agents)
 //
 // Cross-cutting behaviour lives here, not in adapters:
-//   - burst merge: same sender within MERGE_WINDOW_MS -> one message,
-//     context_token from the latest; 0 disables.
-//   - whitelist: ALLOWED_USER_IDS (comma separated); unset -> only the
-//     owner (session ilink_user_id via GET /whoami). Dropped messages
-//     are counted, never logged with body text.
-//   - dedupe: processed message_ids persist in .bridge-processed.json;
-//     an id is marked only after the adapter handled it AND any reply
-//     was confirmed sent. Failures stay in an in-memory retry queue.
-//   - polling/backoff/night-sleep: same rules as scripts/poller.mjs;
-//     never auto-issues a login QR code.
-//
-// Env: RELAY_URL (or WORKER_URL), RELAY_TOKEN, ADAPTER, MERGE_WINDOW_MS
-// (default 3000), ALLOWED_USER_IDS, FILE_BRIDGE_DIR, WEBHOOK_URL,
-// WEBHOOK_SECRET, POLL_MS, POLL_NIGHT_SLEEP_MS, MUSE_WECHAT_RELAY_DIR.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+//   - multi-binding: BINDING=<name> isolates state/media/whitelist/processed
+//     under bindings/<name>/ (legacy root layout preserved for "default").
+//   - burst merge + pre-send recheck: merges bursts within MERGE_WINDOW_MS;
+//     before sending, checks if the same sender sent newer messages while
+//     the AI was thinking and merges/re-runs once (capped at 2 rechecks).
+//   - typing indicator: best-effort /typing/start before adapter, /typing/stop after.
+//   - quote restoration: local 30-day QuoteIndex restores quoted_message text.
+//   - long-text chunking: splits long replies along paragraph boundaries.
+//   - whitelist + pending senders: default owner-only; strangers logged by ID only.
+//   - dedupe + dead-letter: marks processed only after confirmed send; moves
+//     persistent failures (>MAX_SEND_RETRIES) to .dead-letter.json.
+//   - session expiry alert-once + watchdog: never auto-issues QR code.
+//   - media: auto-downloads inbound encrypted media and encrypts/uploads
+//     outbound image_path/file_path/video_path. Voice sending is forbidden.
+
+import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { basename, join } from 'node:path';
 import { createFileInboxAdapter } from '../adapters/file-inbox.mjs';
 import { createWebhookAdapter } from '../adapters/webhook.mjs';
 import { createMuseAdapter } from '../adapters/muse.mjs';
+import { createDeepSeekPilot } from '../adapters/deepseek-pilot.mjs';
+import { createAiTestSwitch, isAiTestCommand, queuedAt, replayed } from '../src/ai-switch.mjs';
+import { resolveBindingPaths } from '../src/bindings.mjs';
+import { DeadLetterStore, RequeueStore, splitLongText } from '../src/chunking.mjs';
+import {
+  acquireInstanceLock,
+  hasConfirmedMessageId,
+  isMainModule,
+  readNonSecretEnvFile,
+  writeFileAtomic,
+} from '../src/fs-utils.mjs';
+import { downloadMedia, extractMediaRefs, uploadMedia } from '../src/media.mjs';
+import { WatchdogTracker } from '../src/ops.mjs';
+import { QuoteIndex } from '../src/quote-index.mjs';
 
 const msgKey = (m) => `${m.message_id}:${m.from_user_id}`;
 
 // ---- pure helpers (exported for tests) ---------------------------------
 
-// Group consecutive messages from the same sender whose create_time_ms
-// gaps fit the window. Merged: text joined with \n, item_list
-// concatenated, context_token/message_id from the latest, message_ids
-// lists every source id (dedupe marks them all).
 export function mergeMessages(messages, windowMs) {
   if (!windowMs || windowMs <= 0) {
-    return messages.map((m) => ({ ...m, message_ids: [m.message_id] }));
+    return messages.map((m) => ({ ...m, message_ids: m.message_ids?.length ? [...m.message_ids] : [m.message_id] }));
   }
   const out = [];
   for (const m of messages) {
@@ -48,12 +59,19 @@ export function mergeMessages(messages, windowMs) {
     if (last && last.from_user_id === m.from_user_id && gap != null && gap >= 0 && gap <= windowMs) {
       last.text = [last.text, m.text].filter(Boolean).join('\n');
       last.item_list = [...(last.item_list || []), ...(m.item_list || [])];
+      if (Array.isArray(last.media) || Array.isArray(m.media)) {
+        last.media = [...(last.media || []), ...(m.media || [])];
+      }
       last.context_token = m.context_token;
       last.message_id = m.message_id;
-      last.message_ids.push(m.message_id);
+      last.message_ids.push(...(m.message_ids?.length ? m.message_ids : [m.message_id]));
       last.create_time_ms = m.create_time_ms;
+      if (m.ref_msg != null && last.ref_msg == null) last.ref_msg = m.ref_msg;
+      if (m.quote_msg_id != null && last.quote_msg_id == null) last.quote_msg_id = m.quote_msg_id;
+      if (m.voice_text) last.voice_text = [last.voice_text, m.voice_text].filter(Boolean).join('\n');
+      if (m._attempts != null) last._attempts = Math.max(last._attempts || 0, m._attempts);
     } else {
-      out.push({ ...m, message_ids: [m.message_id] });
+      out.push({ ...m, message_ids: m.message_ids?.length ? [...m.message_ids] : [m.message_id] });
     }
   }
   return out;
@@ -65,7 +83,6 @@ export function parseAllowlist(envValue) {
   return ids.length ? new Set(ids) : null;
 }
 
-// allowlist null -> owner-only. Owner unknown (not logged in) -> deny.
 export function isAllowed(fromUserId, allowlist, ownerUserId) {
   if (allowlist) return allowlist.has(fromUserId);
   return Boolean(ownerUserId) && fromUserId === ownerUserId;
@@ -82,7 +99,14 @@ export class ProcessedStore {
     this.set = new Set(this.keys);
   }
 
-  has(msg) { return msg.message_id != null && this.set.has(msgKey(msg)); }
+  has(msg) {
+    if (Array.isArray(msg.message_ids) && msg.message_ids.length > 0) {
+      const validIds = msg.message_ids.filter((id) => id != null);
+      if (validIds.length === 0) return false;
+      return validIds.every((id) => this.set.has(`${id}:${msg.from_user_id}`));
+    }
+    return msg.message_id != null && this.set.has(msgKey(msg));
+  }
 
   mark(msg) {
     const ids = msg.message_ids?.length ? msg.message_ids : [msg.message_id];
@@ -94,76 +118,382 @@ export class ProcessedStore {
     this.keys = this.keys.slice(-this.limit);
     this.set = new Set(this.keys);
     if (this.file) {
-      const tmp = `${this.file}.tmp`;
-      writeFileSync(tmp, JSON.stringify(this.keys), { mode: 0o600 });
-      renameSync(tmp, this.file);
+      writeFileAtomic(this.file, JSON.stringify(this.keys));
     }
   }
 }
 
-// One batch through whitelist -> dedupe -> merge -> adapter -> reply.
-// Returns { handled, dropped, failed } counts; failed messages are
-// returned in `retry` for the caller to requeue.
-export async function processBatch(messages, {
-  adapter, sendReply, allowlist = null, ownerUserId = '', mergeWindowMs = 3000,
-  processed = new ProcessedStore(null), log = () => {},
-} = {}) {
+export class PendingSendersStore {
+  constructor(file, now = Date.now) {
+    this.file = file;
+    this.now = now;
+    this.map = {};
+    if (file && existsSync(file)) {
+      try { this.map = JSON.parse(readFileSync(file, 'utf8')) || {}; } catch { this.map = {}; }
+    }
+  }
+
+  record(userId) {
+    if (!userId) return;
+    const ts = this.now();
+    const cur = this.map[userId];
+    if (cur) {
+      cur.count += 1;
+      cur.last_seen = ts;
+    } else {
+      this.map[userId] = { user_id: userId, count: 1, first_seen: ts, last_seen: ts };
+    }
+    this.save();
+  }
+
+  remove(userId) {
+    if (this.map[userId]) {
+      delete this.map[userId];
+      this.save();
+    }
+  }
+
+  list() {
+    return Object.values(this.map).sort((a, b) => b.last_seen - a.last_seen);
+  }
+
+  save() {
+    if (!this.file) return;
+    writeFileAtomic(this.file, JSON.stringify(this.map, null, 2));
+  }
+}
+
+export class SessionAlertTracker {
+  constructor(file, now = Date.now) {
+    this.file = file;
+    this.now = now;
+    this.alerted = Boolean(file && existsSync(file));
+  }
+
+  onExpired(onAlert) {
+    if (this.alerted) return false;
+    this.alerted = true;
+    const payload = {
+      event: 'session_expired',
+      at: this.now(),
+      action_required: 'Run `npm run setup` or `node scripts/setup.mjs login` to scan QR manually. QR is never auto-issued.',
+    };
+    if (this.file) {
+      writeFileAtomic(this.file, JSON.stringify(payload, null, 2));
+    }
+    onAlert?.(payload);
+    return true;
+  }
+
+  onHealthy() {
+    if (!this.alerted) return false;
+    this.alerted = false;
+    if (this.file && existsSync(this.file)) {
+      try { unlinkSync(this.file); } catch { /* ignore */ }
+    }
+    return true;
+  }
+}
+
+function hasReplyContent(reply) {
+  if (!reply || typeof reply !== 'object') return false;
+  return Boolean(
+    reply.text || reply.image || reply.image_item || reply.image_path
+    || reply.file || reply.file_item || reply.file_path
+    || reply.video || reply.video_item || reply.video_path
+    || (Array.isArray(reply.items) && reply.items.length)
+    || reply.voice || reply.voice_item || reply.voice_path,
+  );
+}
+
+export function replyHasVoice(reply) {
+  if (!reply || typeof reply !== 'object') return false;
+  if (reply.voice || reply.voice_item || reply.voice_path) return true;
+  if (Array.isArray(reply.items) && reply.items.some((it) => Number(it?.type) === 3 || it?.voice_item != null)) {
+    return true;
+  }
+  return false;
+}
+
+function appendBurst(baseMsg, extras) {
+  const merged = {
+    ...baseMsg,
+    message_ids: baseMsg.message_ids?.length ? [...baseMsg.message_ids] : [baseMsg.message_id],
+  };
+  for (const extra of extras) {
+    merged.text = [merged.text, extra.text].filter(Boolean).join('\n');
+    merged.item_list = [...(merged.item_list || []), ...(extra.item_list || [])];
+    if (Array.isArray(merged.media) || Array.isArray(extra.media)) {
+      merged.media = [...(merged.media || []), ...(extra.media || [])];
+    }
+    if (Array.isArray(merged.downloaded_media) || Array.isArray(extra.downloaded_media)) {
+      merged.downloaded_media = [...(merged.downloaded_media || []), ...(extra.downloaded_media || [])];
+    }
+    if (extra.voice_text) {
+      merged.voice_text = [merged.voice_text, extra.voice_text].filter(Boolean).join('\n');
+    }
+    if (extra.ref_msg != null && merged.ref_msg == null) merged.ref_msg = extra.ref_msg;
+    if (extra.quote_msg_id != null && merged.quote_msg_id == null) merged.quote_msg_id = extra.quote_msg_id;
+    if (extra.quoted_message != null && merged.quoted_message == null) merged.quoted_message = extra.quoted_message;
+    if (extra.context_token) merged.context_token = extra.context_token;
+    if (extra.message_id != null) merged.message_id = extra.message_id;
+    merged.message_ids.push(...(extra.message_ids?.length ? extra.message_ids : [extra.message_id]));
+    if (extra.create_time_ms != null) merged.create_time_ms = extra.create_time_ms;
+  }
+  return merged;
+}
+
+async function processAiTestBatch(messages, options) {
+  const { aiTest, ownerUserId, allowlist, processed, sendAiTestText, log, recheckNewer } = options;
+  const result = { handled: 0, dropped: 0, dead: 0, retry: [] };
+  let ordinary = [];
+  async function flush(beforeSwitch = false) {
+    if (!ordinary.length) return;
+    const normal = await processBatch(ordinary, {
+      ...options, aiTest: null,
+      // Don't leap over an already-collected switch while replying to an older message.
+      recheckNewer: beforeSwitch && recheckNewer
+        ? (sender) => sender === ownerUserId ? [] : recheckNewer(sender)
+        : recheckNewer,
+    });
+    result.handled += normal.handled;
+    result.dropped += normal.dropped;
+    result.dead += normal.dead;
+    result.retry.push(...normal.retry);
+    ordinary = [];
+  }
+  for (const msg of messages) {
+    if (processed.has(msg) || aiTest.attempted.has(msg)) continue;
+    const command = isAiTestCommand(msg);
+    const ownerAllowed = Boolean(ownerUserId && msg.from_user_id === ownerUserId
+      && isAllowed(msg.from_user_id, allowlist, ownerUserId));
+    if (command && (!ownerAllowed || msg[replayed] || msg._attempts)) continue;
+    if (!command && !(ownerAllowed && aiTest.isArmedFor(msg, ownerUserId))) {
+      ordinary.push(msg);
+      continue;
+    }
+    await flush(true);
+    if (processed.has(msg) || aiTest.attempted.has(msg)) continue;
+    if (!command && !aiTest.isArmedFor(msg, ownerUserId)) {
+      ordinary.push(msg);
+      continue;
+    }
+    if (await aiTest.handle(msg, { command, sendOnce: sendAiTestText, log })) processed.mark(msg);
+    result.handled++;
+  }
+  await flush();
+  return result;
+}
+
+// One batch through whitelist -> dedupe -> merge -> quote enrich -> typing ->
+// adapter -> pre-send recheck -> reply -> mark processed (or retry/dead-letter).
+export async function processBatch(messages, options = {}) {
+  const {
+    adapter, sendReply, allowlist = null, ownerUserId = '', mergeWindowMs = 3000,
+    processed = new ProcessedStore(null), pendingSenders = null,
+    quoteIndex = null, deadLetter = null, maxRetries = 3,
+    prepareMessage = null, typingStart = null, typingStop = null,
+    recheckNewer = null, maxRechecks = 2, log = () => {},
+    aiTest = null, sendAiTestText = null,
+  } = options;
+  if (aiTest) return processAiTestBatch(messages, {
+    ...options, aiTest, ownerUserId, allowlist, processed, sendAiTestText, log, recheckNewer,
+  });
   let dropped = 0;
   const allowed = [];
   for (const m of messages) {
-    if (!isAllowed(m.from_user_id, allowlist, ownerUserId)) { dropped++; continue; }
+    if (!isAllowed(m.from_user_id, allowlist, ownerUserId)) {
+      dropped++;
+      pendingSenders?.record(m.from_user_id);
+      continue;
+    }
     if (processed.has(m)) continue;
     allowed.push(m);
   }
   if (dropped) log(`whitelist dropped ${dropped} message(s)`);
 
-  let handled = 0;
-  const retry = [];
-  for (const msg of mergeMessages(allowed, mergeWindowMs)) {
-    try {
-      const reply = await adapter.onMessage(msg);
-      if (reply && (reply.text || reply.image)) {
-        await sendReply(msg, reply);
-      }
-      processed.mark(msg);
-      handled++;
-    } catch (e) {
-      log(`adapter/send failed (${e.message}), will retry`);
-      retry.push(...(msg.message_ids || [msg.message_id]).map((id) => ({
-        ...msg, message_id: id, message_ids: undefined,
-      })));
+  // Index every individual inbound message before burst merging so users can
+  // quote any earlier message inside a burst, not only the last one.
+  if (quoteIndex) {
+    for (const m of allowed) {
+      quoteIndex.record({
+        message_id: m.message_id,
+        from_user_id: m.from_user_id,
+        text: m.text,
+        media_names: (m.media || []).map((x) => x.file_name || x.kind).filter(Boolean),
+      });
     }
   }
-  return { handled, dropped, retry };
+
+  let handled = 0;
+  let deadCount = 0;
+  const retry = [];
+  for (const rawMsg of mergeMessages(allowed, mergeWindowMs)) {
+    let current = rawMsg;
+    try {
+      // Enrich if this message quotes an earlier message (local index or inline ref_msg).
+      if (quoteIndex) {
+        current = quoteIndex.enrichMessage(current);
+      }
+
+      if (prepareMessage) current = await prepareMessage(current);
+
+      let reply = null;
+      let rechecks = 0;
+      await typingStart?.(current).catch(() => {});
+      try {
+        while (true) {
+          reply = await adapter.onMessage(current);
+          if (recheckNewer && rechecks < maxRechecks) {
+            const newer = await recheckNewer(current.from_user_id);
+            if (Array.isArray(newer) && newer.length > 0) {
+              rechecks++;
+              const preparedNewer = [];
+              for (let nm of newer) {
+                if (quoteIndex) {
+                  quoteIndex.record({
+                    message_id: nm.message_id,
+                    from_user_id: nm.from_user_id,
+                    text: nm.text,
+                    media_names: (nm.media || []).map((x) => x.file_name || x.kind).filter(Boolean),
+                  });
+                  nm = quoteIndex.enrichMessage(nm);
+                }
+                if (prepareMessage) nm = await prepareMessage(nm);
+                preparedNewer.push(nm);
+              }
+              current = appendBurst(current, preparedNewer);
+              log(`pre-send recheck merged ${newer.length} newer message(s), re-running adapter`);
+              continue;
+            }
+          }
+          break;
+        }
+      } finally {
+        await typingStop?.(current).catch(() => {});
+      }
+
+      if (hasReplyContent(reply)) {
+        const sentMeta = await sendReply(current, reply);
+        if (quoteIndex) {
+          const mediaNames = [reply.file_name || reply.image_path || reply.file_path || reply.video_path]
+            .filter(Boolean)
+            .map((p) => basename(String(p)));
+          if (Array.isArray(sentMeta?.sent_chunks) && sentMeta.sent_chunks.length > 0) {
+            for (let i = 0; i < sentMeta.sent_chunks.length; i++) {
+              const ch = sentMeta.sent_chunks[i];
+              if (ch?.message_id != null) {
+                quoteIndex.record({
+                  message_id: ch.message_id,
+                  from_user_id: 'bot',
+                  text: ch.text || '',
+                  media_names: i === sentMeta.sent_chunks.length - 1 ? mediaNames : [],
+                });
+              }
+            }
+          } else if (sentMeta?.message_id != null) {
+            quoteIndex.record({
+              message_id: sentMeta.message_id,
+              from_user_id: 'bot',
+              text: reply.text || '',
+              media_names: mediaNames,
+            });
+          }
+        }
+      }
+      processed.mark(current);
+      handled++;
+    } catch (e) {
+      // If multi-chunk send partially succeeded before failing, still index
+      // already-delivered chunks so users quoting them can be resolved.
+      if (quoteIndex && Array.isArray(e?.sent_chunks)) {
+        for (const ch of e.sent_chunks) {
+          if (ch?.message_id != null) {
+            quoteIndex.record({ message_id: ch.message_id, from_user_id: 'bot', text: ch.text || '' });
+          }
+        }
+      }
+      const attempts = (current._attempts || 0) + 1;
+      if (deadLetter && attempts >= maxRetries) {
+        deadLetter.add({ ...current, _attempts: attempts }, e.message);
+        deadCount++;
+        log(`message ${current.message_id} moved to dead-letter after ${attempts} attempts (${e.message})`);
+      } else {
+        log(`adapter/send failed (${e.message}), will retry (attempt ${attempts}/${maxRetries})`);
+        // Keep the merged unit intact (never duplicate N copies per message_id).
+        retry.push({ ...current, _attempts: attempts });
+      }
+    }
+  }
+  return { handled, dropped, dead: deadCount, retry };
+}
+
+function loadRelayToken(tokenCandidates) {
+  if (process.env.RELAY_TOKEN) return process.env.RELAY_TOKEN.trim();
+  for (const file of tokenCandidates) {
+    if (file && existsSync(file)) return readFileSync(file, 'utf8').trim();
+  }
+  return '';
+}
+
+function safeFileSegment(s) {
+  return String(s || 'item').replace(/[^A-Za-z0-9_.-]/g, '_');
 }
 
 // ---- runtime ------------------------------------------------------------
 
 async function main() {
+  const BINDING = process.env.BINDING || 'default';
   const PROJECT_DIR = process.env.MUSE_WECHAT_RELAY_DIR
     || join(homedir(), 'workspace', 'muse-wechat-relay');
-  const RELAY_URL = (process.env.RELAY_URL || process.env.WORKER_URL || 'http://127.0.0.1:8787')
-    .replace(/\/+$/, '');
-  const RELAY_TOKEN = process.env.RELAY_TOKEN || '';
-  const ADAPTER = (process.env.ADAPTER || 'file').toLowerCase();
-  const MERGE_WINDOW_MS = Number(process.env.MERGE_WINDOW_MS ?? 3000);
-  const POLL_MS = Number(process.env.POLL_MS || 2000);
-  const NIGHT_SLEEP_MS = Number(process.env.POLL_NIGHT_SLEEP_MS || 0);
-  const allowlist = parseAllowlist(process.env.ALLOWED_USER_IDS);
+  const paths = resolveBindingPaths({ repoDir: process.cwd(), binding: BINDING });
+  const fileCfg = readNonSecretEnvFile(paths.envFile);
+  const envOrCfg = (k, fallback) => (process.env[k] !== undefined ? process.env[k] : (fileCfg[k] ?? fallback));
 
-  if (!RELAY_TOKEN) { console.error('RELAY_TOKEN env is required'); process.exit(1); }
-  mkdirSync(PROJECT_DIR, { recursive: true });
+  const PORT = envOrCfg('PORT', String(paths.defaultPort));
+  const RELAY_URL = (process.env.RELAY_URL || process.env.WORKER_URL || fileCfg.RELAY_URL || `http://127.0.0.1:${PORT}`)
+    .replace(/\/+$/, '');
+  const RELAY_TOKEN = loadRelayToken([
+    paths.tokenFile,
+    join(process.cwd(), '.relay-token'),
+    join(PROJECT_DIR, '.relay-token'),
+  ]);
+  const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET?.trim()
+    || (existsSync(paths.webhookSecretFile) ? readFileSync(paths.webhookSecretFile, 'utf8').trim() : '');
+  const ADAPTER = String(envOrCfg('ADAPTER', 'file')).toLowerCase();
+  const MERGE_WINDOW_MS = Number(envOrCfg('MERGE_WINDOW_MS', '3000'));
+  const POLL_MS = Number(envOrCfg('POLL_MS', '2000'));
+  const NIGHT_SLEEP_MS = Number(envOrCfg('POLL_NIGHT_SLEEP_MS', '0'));
+  const DOWNLOAD_MEDIA = envOrCfg('DOWNLOAD_MEDIA', '1') !== '0';
+  const MEDIA_DIR = envOrCfg('MEDIA_DIR', paths.mediaDir);
+  const MAX_REPLY_CHARS = Number(envOrCfg('MAX_REPLY_CHARS', '1800'));
+  const MAX_SEND_RETRIES = Number(envOrCfg('MAX_SEND_RETRIES', '3'));
+  const ENABLE_TYPING = envOrCfg('ENABLE_TYPING', '1') !== '0';
+  const ENABLE_PRE_SEND_RECHECK = envOrCfg('PRE_SEND_RECHECK', '1') !== '0';
+  const allowlist = parseAllowlist(envOrCfg('ALLOWED_USER_IDS', ''));
+
+  if (!RELAY_TOKEN) {
+    console.error(`RELAY_TOKEN env or .relay-token file is required (binding=${paths.name})`);
+    process.exit(1);
+  }
+  mkdirSync(paths.baseDir, { recursive: true });
+  const instanceLock = acquireInstanceLock(paths.bridgeLockFile);
+  if (!instanceLock.ok) {
+    console.error(`another bridge instance is already running for binding=${paths.name} (pid=${instanceLock.holderPid ?? 'unknown'})`);
+    process.exit(1);
+  }
+  process.on('exit', () => instanceLock.release());
 
   let adapter;
   if (ADAPTER === 'file') {
     adapter = createFileInboxAdapter({
-      dir: process.env.FILE_BRIDGE_DIR || join(PROJECT_DIR, 'file-bridge'),
-      timeoutMs: Number(process.env.FILE_REPLY_TIMEOUT_MS || 120_000),
+      dir: envOrCfg('FILE_BRIDGE_DIR', paths.fileBridgeDir),
+      timeoutMs: Number(envOrCfg('FILE_REPLY_TIMEOUT_MS', '120000')),
     });
   } else if (ADAPTER === 'webhook') {
     adapter = createWebhookAdapter({
-      url: process.env.WEBHOOK_URL,
-      secret: process.env.WEBHOOK_SECRET || '',
+      url: envOrCfg('WEBHOOK_URL', ''),
+      secret: WEBHOOK_SECRET,
     });
   } else if (ADAPTER === 'muse') {
     adapter = createMuseAdapter({ projectDir: PROJECT_DIR });
@@ -172,7 +502,25 @@ async function main() {
     process.exit(1);
   }
 
-  const processed = new ProcessedStore(join(PROJECT_DIR, '.bridge-processed.json'));
+  const aiTest = ADAPTER === 'file'
+    ? createAiTestSwitch({
+      attempted: new ProcessedStore(join(paths.runDir, 'ai-test-attempted.json')),
+      deepSeek: createDeepSeekPilot({
+        apiKey: process.env.DEEPSEEK_API_KEY,
+        budgetDir: join(process.cwd(), '.run', 'deepseek-pilot'),
+      }),
+    })
+    : null;
+  const processed = new ProcessedStore(paths.processedFile);
+  const pendingSenders = new PendingSendersStore(paths.pendingSendersFile);
+  const sessionAlert = new SessionAlertTracker(paths.sessionAlertFile);
+  const quoteIndex = new QuoteIndex(paths.quoteIndexFile);
+  const deadLetter = new DeadLetterStore(paths.deadLetterFile);
+  const requeueStore = new RequeueStore(paths.requeueFile);
+  const watchdog = new WatchdogTracker(paths.watchdogFile, {
+    maintenanceFile: paths.maintenanceFile,
+  });
+
   let stopping = false;
   let wake = null;
   process.on('SIGTERM', () => { stopping = true; wake?.(); });
@@ -186,7 +534,7 @@ async function main() {
     new Intl.DateTimeFormat('en-GB', { hour: 'numeric', hour12: false, timeZone: 'Asia/Shanghai' })
       .format(new Date()),
   );
-  const log = (s) => console.log(new Date().toISOString(), s);
+  const log = (s) => console.log(new Date().toISOString(), `[${paths.name}]`, s);
 
   async function call(path, method = 'GET', body) {
     const res = await fetch(`${RELAY_URL}${path}`, {
@@ -199,72 +547,325 @@ async function main() {
     return { status: res.status, data };
   }
 
-  async function sendReply(msg, reply) {
+  async function sendAiTestText(msg, text) {
+    // One text bubble, one request. Do not retry an ambiguous receipt or chunk it.
     const res = await call('/send', 'POST', {
-      to_user_id: msg.from_user_id,
-      context_token: msg.context_token,
-      text: reply.text,
-      image: reply.image,
+      to_user_id: msg.from_user_id, context_token: msg.context_token, text,
     });
-    if (!res.data?.ok) throw new Error(`send failed: ${res.data?.error || res.status}`);
+    return res.status === 200 ? res.data : null;
   }
 
-  log(`bridge started adapter=${adapter.name} -> ${RELAY_URL}`);
-  let retryQueue = [];
+  async function requestUploadUrl(payload) {
+    const res = await call('/media/upload_url', 'POST', payload);
+    if (!res.data?.ok) {
+      throw new Error(`upload_url failed: ${res.data?.error || res.status}`);
+    }
+    return res.data;
+  }
+
+  async function prepareMessage(msg) {
+    if (!DOWNLOAD_MEDIA) return msg;
+    const refs = extractMediaRefs(msg.item_list);
+    if (!refs.length) return msg;
+    const downloaded = [];
+    for (const ref of refs) {
+      const savePath = join(
+        MEDIA_DIR,
+        `${safeFileSegment(msg.message_id)}-${ref.index}-${safeFileSegment(ref.file_name)}`,
+      );
+      try {
+        const result = await downloadMedia({
+          media: ref.media,
+          aeskey: ref.aeskey,
+          kind: ref.kind,
+          fileName: ref.file_name,
+          savePath,
+        });
+        downloaded.push({
+          kind: result.kind,
+          path: result.path,
+          file_name: result.file_name,
+          size: result.size,
+        });
+      } catch (e) {
+        log(`media download failed (${ref.kind}): ${e.message}`);
+        downloaded.push({ kind: ref.kind, error: e.message, file_name: ref.file_name });
+      }
+    }
+    return { ...msg, downloaded_media: downloaded };
+  }
+
+  async function sendReply(msg, reply) {
+    if (replyHasVoice(reply)) {
+      throw new Error('voice_not_supported');
+    }
+    const items = Array.isArray(reply.items) ? [...reply.items] : [];
+    if (reply.image_path) {
+      const uploaded = await uploadMedia({
+        kind: 'image',
+        filePath: reply.image_path,
+        toUserId: msg.from_user_id,
+        requestUploadUrl,
+      });
+      items.push(uploaded.item);
+    }
+    if (reply.file_path) {
+      const uploaded = await uploadMedia({
+        kind: 'file',
+        filePath: reply.file_path,
+        fileName: reply.file_name || basename(reply.file_path),
+        toUserId: msg.from_user_id,
+        requestUploadUrl,
+      });
+      items.push(uploaded.item);
+    }
+    if (reply.video_path) {
+      const uploaded = await uploadMedia({
+        kind: 'video',
+        filePath: reply.video_path,
+        playLength: reply.play_length,
+        toUserId: msg.from_user_id,
+        requestUploadUrl,
+      });
+      items.push(uploaded.item);
+    }
+
+    const sendWithConfirm = async (payload, retries = 2) => {
+      let lastRes = null;
+      for (let attempt = 0; attempt <= retries; attempt++) {
+        const res = await call('/send', 'POST', payload);
+        if (hasConfirmedMessageId(res.data)) return res.data;
+        lastRes = res;
+        // Never retry 4xx client/auth/voice errors.
+        if (res.status >= 400 && res.status < 500) break;
+        if (attempt < retries) await sleep(500 * 2 ** attempt);
+      }
+      throw new Error(`send failed: ${lastRes?.data?.error || (lastRes?.data?.ok ? 'send_not_confirmed' : lastRes?.status)}`);
+    };
+
+    const textChunks = reply.text ? splitLongText(reply.text, MAX_REPLY_CHARS) : [];
+    let lastResult = null;
+    const sentChunks = [];
+
+    if (textChunks.length > 1) {
+      for (let i = 0; i < textChunks.length; i++) {
+        const isLast = i === textChunks.length - 1;
+        try {
+          const data = await sendWithConfirm({
+            to_user_id: msg.from_user_id,
+            context_token: msg.context_token,
+            text: textChunks[i],
+            ...(isLast ? {
+              image: reply.image,
+              image_item: reply.image_item,
+              file: reply.file,
+              file_item: reply.file_item,
+              video: reply.video,
+              video_item: reply.video_item,
+              items: items.length ? items : undefined,
+            } : {}),
+          });
+          lastResult = data;
+          sentChunks.push({ message_id: data.message_id, text: textChunks[i] });
+        } catch (err) {
+          err.sent_chunks = sentChunks;
+          throw err;
+        }
+      }
+      return { ...lastResult, sent_chunks: sentChunks };
+    }
+
+    return sendWithConfirm({
+      to_user_id: msg.from_user_id,
+      context_token: msg.context_token,
+      text: textChunks[0] ?? reply.text,
+      image: reply.image,
+      image_item: reply.image_item,
+      file: reply.file,
+      file_item: reply.file_item,
+      video: reply.video,
+      video_item: reply.video_item,
+      items: items.length ? items : undefined,
+    }, 0);
+  }
+
+  const typingStart = ENABLE_TYPING
+    ? (msg) => call('/typing/start', 'POST', { to_user_id: msg.from_user_id, context_token: msg.context_token })
+    : null;
+  const typingStop = ENABLE_TYPING
+    ? (msg) => call('/typing/stop', 'POST', { to_user_id: msg.from_user_id, context_token: msg.context_token })
+    : null;
+
   let pending = [];
+  let retryQueue = [];
   let pendingSince = 0;
+  let pollHealthy = false;
+  const mergeWaitMs = () => pending.length && !retryQueue.length && MERGE_WINDOW_MS > 0
+    ? Math.max(0, pendingSince + MERGE_WINDOW_MS - Date.now())
+    : 0;
+
+  // Short-timeout peek poll (~1s) prevents a 35s long-poll stall before every
+  // reply while still catching messages sent while the AI was thinking.
+  const recheckNewer = ENABLE_PRE_SEND_RECHECK
+    ? async (fromUserId) => {
+      const collect = () => {
+        const fromSame = [];
+        const kept = [];
+        let sawCommand = false;
+        for (const m of pending) {
+          if (m.from_user_id !== fromUserId) { kept.push(m); continue; }
+          if (processed.has(m) || aiTest?.attempted.has(m)) continue;
+          if (aiTest && isAiTestCommand(m)) sawCommand = true;
+          if (sawCommand) kept.push(m);
+          else fromSame.push(m);
+        }
+        pending = kept;
+        return fromSame;
+      };
+      const p = await call('/poll', 'POST', { peek: true, timeout_ms: 1000 });
+      if (p.data?.error === 'session_expired') {
+        sessionAlert.onExpired(() => {
+          log('ALERT: WeChat session expired (errcode -14). Manual re-login required; QR code will NOT be auto-issued.');
+        });
+        return collect();
+      }
+      if (p.data?.ok && (p.data.received > 0 || p.data.inbox_size > 0)) {
+        const ib = await call('/inbox?ack=1');
+        const incoming = ib.data?.messages ?? [];
+        if (incoming.length) {
+          pendingSince = Date.now();
+          for (const m of incoming) m[queuedAt] = pendingSince;
+          pending.push(...incoming);
+        }
+      }
+      return collect();
+    }
+    : null;
+
+  log(`bridge started adapter=${adapter.name} -> ${RELAY_URL}`);
 
   while (!stopping) {
     try {
       if (NIGHT_SLEEP_MS > 0 && beijingHour() < 8) { await sleep(NIGHT_SLEEP_MS); continue; }
-      const poll = await call('/poll', 'POST');
-      if (poll.status === 409 || poll.data?.error === 'not_logged_in'
-          || poll.data?.error === 'session_expired') {
-        log('not logged in, backing off 60s');
-        await sleep(60_000);
-        continue;
-      }
-      if (poll.status === 507) { log('relay inbox full, waiting'); await sleep(POLL_MS); continue; }
-      if (!poll.data?.ok) { log(`poll failed (${poll.status}), retrying`); await sleep(POLL_MS); continue; }
+      const remaining = mergeWaitMs();
+      // Idle can wait for a full long poll, but a buffered burst must never
+      // sit behind one. Use bounded peeks (the relay floors them at 200 ms).
+      if (!pending.length || remaining > 0 || !pollHealthy) {
+        const peek = pending.length > 0;
+        pollHealthy = false;
+        const poll = await call('/poll', 'POST', peek
+          ? { peek: true, timeout_ms: Math.min(1000, Math.max(200, remaining)) }
+          : undefined);
+        if (poll.data?.error === 'session_expired') {
+          sessionAlert.onExpired(() => {
+            log('ALERT: WeChat session expired (errcode -14). Manual re-login required; QR code will NOT be auto-issued.');
+          });
+          await sleep(60_000);
+          continue;
+        }
+        if (poll.status === 401) {
+          log('relay authentication failed (401 unauthorized); check .relay-token for this binding');
+          await sleep(30_000);
+          continue;
+        }
+        if (poll.status === 409 || poll.data?.error === 'not_logged_in') {
+          log('not logged in, backing off 60s');
+          await sleep(60_000);
+          continue;
+        }
+        if (poll.status === 507) { log('relay inbox full, waiting'); await sleep(POLL_MS); continue; }
+        if (!poll.data?.ok) {
+          const wd = watchdog.onFailure(`poll_http_${poll.status}`);
+          if (wd.shouldAlert) {
+            log(`WATCHDOG ALERT: polling failing continuously for ${Math.round(wd.elapsedMs / 1000)}s`);
+          }
+          await sleep(POLL_MS);
+          continue;
+        }
 
-      const inbox = await call('/inbox?ack=1');
-      const fresh = inbox.data?.messages ?? [];
-      if (fresh.length && !pending.length) pendingSince = Date.now();
-      pending.push(...fresh);
+        if (sessionAlert.onHealthy()) {
+          log('session recovered and polling healthy');
+        }
+        const okWd = watchdog.onSuccess();
+        if (okWd.shouldNotifyRecovery) {
+          log('WATCHDOG RECOVERED: polling is healthy again');
+        }
 
-      // Hold the batch for the merge window so bursts arrive whole.
-      const waited = Date.now() - pendingSince;
-      if (pending.length && MERGE_WINDOW_MS > 0 && waited < MERGE_WINDOW_MS && !retryQueue.length) {
-        await sleep(Math.min(POLL_MS, MERGE_WINDOW_MS - waited));
-        continue;
+        const inbox = await call('/inbox?ack=1');
+        pollHealthy = true;
+        const fresh = inbox.data?.messages ?? [];
+        // Sliding burst window: every new arrival re-arms the quiet timer,
+        // so "image, then 'what is this?' a few seconds later" lands in one
+        // batch instead of dispatching the image alone. Real-device find
+        // 2026-12-17: fixed window split an instant image+text pair into
+        // two replies and the second lost the image context.
+        if (fresh.length) {
+          pendingSince = Date.now();
+          for (const m of fresh) m[queuedAt] = pendingSince;
+          pending.push(...fresh);
+        }
+
+        // Drain .requeue.json only once polling is healthy and ready to dispatch.
+        const requeued = requeueStore.drain();
+        if (requeued.length) {
+          for (const m of requeued) m[replayed] = true;
+          retryQueue.push(...requeued);
+          log(`picked up ${requeued.length} requeued dead-letter message(s)`);
+        }
+
+        const wait = mergeWaitMs();
+        if (wait > 0) {
+          // Some relays return an empty peek immediately; avoid a busy loop.
+          if (peek && !fresh.length) await sleep(Math.min(50, wait));
+          continue;
+        }
       }
 
       const batch = [...retryQueue, ...pending];
-      retryQueue = [];
-      pending = [];
       if (batch.length) {
         let ownerUserId = '';
-        if (!allowlist) {
+        if (!allowlist || aiTest) {
           const who = await call('/whoami');
-          ownerUserId = who.data?.owner_user_id || '';
+          if (who.status === 200 && who.data?.ok === true) ownerUserId = who.data.owner_user_id || '';
         }
+        retryQueue = [];
+        pending = [];
         const result = await processBatch(batch, {
-          adapter, sendReply, allowlist, ownerUserId,
-          mergeWindowMs: MERGE_WINDOW_MS, processed, log,
+          adapter, sendReply, allowlist, ownerUserId, aiTest, sendAiTestText,
+          // Same-batch messages already survived the quiet window together;
+          // merge them even if their create_time gap exceeds the window
+          // (typing a follow-up after an image routinely takes >3s).
+          mergeWindowMs: Math.max(MERGE_WINDOW_MS, 15000), processed, pendingSenders,
+          quoteIndex, deadLetter, maxRetries: MAX_SEND_RETRIES,
+          prepareMessage, typingStart, typingStop, recheckNewer, log,
         });
         retryQueue = result.retry;
         if (result.handled) log(`handled ${result.handled} message(s)`);
       }
-      await sleep(POLL_MS);
+      if (!pending.length) await sleep(POLL_MS);
     } catch (e) {
       if (stopping) break;
-      log(`bridge error: ${e.message}, retrying`);
+      pollHealthy = false;
+      const wd = watchdog.onFailure(e.message);
+      if (wd.shouldAlert) {
+        log(`WATCHDOG ALERT: bridge failing continuously for ${Math.round(wd.elapsedMs / 1000)}s (${e.message})`);
+      } else {
+        log(`bridge error: ${e.message}, retrying`);
+      }
       await sleep(POLL_MS);
     }
   }
+  // Persist any remaining in-memory retry/pending messages on graceful shutdown
+  // so restarts never drop unconfirmed work.
+  const leftover = [...retryQueue, ...pending];
+  if (leftover.length) {
+    requeueStore.enqueue(leftover);
+    log(`saved ${leftover.length} pending/retry message(s) to .requeue.json before exit`);
+  }
+  instanceLock.release();
   log('bridge stopped');
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (isMainModule(import.meta.url)) {
   main();
 }

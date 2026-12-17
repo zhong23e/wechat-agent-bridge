@@ -2,24 +2,36 @@
 //
 // Listens on 127.0.0.1:8787 (PORT env overrides the port; the host is
 // fixed to loopback on purpose — this service holds a WeChat session).
-// State lives in ./local-state/ (0700, files 0600, atomic writes).
-// RELAY_TOKEN comes from the environment or a .relay-token file in the
-// working directory / $MUSE_WECHAT_RELAY_DIR. It is never logged.
+// Supports multi-binding isolation via BINDING=<name> (default "default"):
+//   - bindings/<name>/state/ (0700, files 0600, atomic writes)
+//   - legacy ./local-state/ honored automatically for "default"
+// RELAY_TOKEN comes from the environment or the binding's .relay-token file.
+// It is never logged.
 import { createServer } from 'node:http';
-import { mkdirSync, readFileSync, writeFileSync, renameSync, chmodSync, existsSync, unlinkSync } from 'node:fs';
+import { mkdirSync, readFileSync, existsSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createRelay } from './relay-core.mjs';
+import { resolveBindingPaths } from './bindings.mjs';
+import { readNonSecretEnvFile, safeChmod, writeFileAtomic } from './fs-utils.mjs';
 
+const BINDING = process.env.BINDING || 'default';
 const PROJECT_DIR = process.env.MUSE_WECHAT_RELAY_DIR
   || join(homedir(), 'workspace', 'muse-wechat-relay');
-const STATE_DIR = process.env.RELAY_STATE_DIR || join(process.cwd(), 'local-state');
-const PORT = Number(process.env.PORT || 8787);
+const bindingPaths = resolveBindingPaths({ repoDir: process.cwd(), binding: BINDING });
+const bindingCfg = readNonSecretEnvFile(bindingPaths.envFile);
+const STATE_DIR = process.env.RELAY_STATE_DIR || bindingPaths.stateDir;
+const PORT = Number(process.env.PORT || bindingCfg.PORT || bindingPaths.defaultPort);
+const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB guard (media uploads go directly to CDN)
 
 function loadToken() {
   if (process.env.RELAY_TOKEN) return process.env.RELAY_TOKEN.trim();
-  for (const dir of [process.cwd(), PROJECT_DIR]) {
-    const file = join(dir, '.relay-token');
+  const candidates = [
+    bindingPaths.tokenFile,
+    join(process.cwd(), '.relay-token'),
+    join(PROJECT_DIR, '.relay-token'),
+  ];
+  for (const file of candidates) {
     if (existsSync(file)) return readFileSync(file, 'utf8').trim();
   }
   return '';
@@ -27,12 +39,12 @@ function loadToken() {
 
 const relayToken = loadToken();
 if (!relayToken) {
-  console.error('RELAY_TOKEN not set and no .relay-token file found; refusing to start');
+  console.error(`RELAY_TOKEN not set and no .relay-token file found for binding=${bindingPaths.name}; refusing to start`);
   process.exit(1);
 }
 
 mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
-chmodSync(STATE_DIR, 0o700);
+safeChmod(STATE_DIR, 0o700);
 
 const fileFor = (key) => join(STATE_DIR, `${encodeURIComponent(key)}.json`);
 const store = {
@@ -41,9 +53,7 @@ const store = {
     catch (e) { if (e.code === 'ENOENT') return null; throw e; }
   },
   async put(key, value) {
-    const tmp = `${fileFor(key)}.${process.pid}.tmp`;
-    writeFileSync(tmp, value, { mode: 0o600 });
-    renameSync(tmp, fileFor(key)); // atomic on the same filesystem
+    writeFileAtomic(fileFor(key), value, { mode: 0o600, dirMode: 0o700 });
   },
   async delete(key) {
     try { unlinkSync(fileFor(key)); }
@@ -56,7 +66,17 @@ const relay = createRelay({ store, relayToken });
 const server = createServer(async (req, res) => {
   try {
     const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
+    let total = 0;
+    for await (const chunk of req) {
+      total += chunk.length;
+      if (total > MAX_BODY_BYTES) {
+        res.writeHead(413, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'payload_too_large' }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    }
     const body = Buffer.concat(chunks);
     const request = new Request(`http://127.0.0.1:${PORT}${req.url}`, {
       method: req.method,
@@ -67,13 +87,15 @@ const server = createServer(async (req, res) => {
     res.writeHead(response.status, Object.fromEntries(response.headers));
     res.end(Buffer.from(await response.arrayBuffer()));
   } catch {
-    res.writeHead(500, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: false, error: 'internal_error' }));
+    if (!res.headersSent) {
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'internal_error' }));
+    }
   }
 });
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`local relay listening on http://127.0.0.1:${PORT} (state: ${STATE_DIR})`);
+  console.log(`local relay [binding=${bindingPaths.name}] listening on http://127.0.0.1:${PORT} (state: ${STATE_DIR})`);
 });
 
 for (const sig of ['SIGTERM', 'SIGINT']) {

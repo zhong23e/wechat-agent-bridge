@@ -1,0 +1,620 @@
+#!/usr/bin/env node
+// setup.mjs — One-command bootstrap, terminal QR login guide, owner binding,
+// whitelist confirmation, multi-binding management, and ops CLI.
+//
+// Subcommands:
+//   (default) / setup     Full interactive setup & launch
+//   preflight             Check Node version, directories, and credential hygiene
+//   status / health       Inspect relay + login + pending senders + dead-letter
+//   login                 Interactive QR login + owner binding only
+//   whitelist             Show current whitelist & pending unknown senders
+//   approve <user_id>     Approve a pending sender into bridge.env ALLOWED_USER_IDS
+//   bindings              List all configured multi-account bindings (zero secrets)
+//   prune-media           Clean old/oversized decrypted media files
+//   requeue [message_id]  Inspect or pop dead-letter messages
+//
+// Options:
+//   --binding <name>      Target binding name (default: "default")
+//   --port <number>       Local relay loopback port (default: 8787)
+//
+// Security rules:
+//   - RELAY_TOKEN is generated into .relay-token (mode 0600) and NEVER printed.
+//   - bot_token is never returned or logged.
+//   - QR codes are only issued on explicit operator invocation, never auto-reissued on expiry.
+
+import { randomBytes } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline/promises';
+import { fileURLToPath } from 'node:url';
+import { listBindings, resolveBindingPaths } from '../src/bindings.mjs';
+import { DeadLetterStore, RequeueStore } from '../src/chunking.mjs';
+import {
+  isMainModule,
+  isSecretEnvKey,
+  safeChmod,
+  writeFileAtomic,
+} from '../src/fs-utils.mjs';
+import { pruneMediaDir } from '../src/ops.mjs';
+import { renderQrTerminal } from '../src/qr-terminal.mjs';
+import { PendingSendersStore, parseAllowlist } from './bridge.mjs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(__dirname, '..');
+
+// ---- pure/testable helpers ---------------------------------------------
+
+export function ensureRelayToken(dir = REPO_ROOT) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tokenFile = join(dir, '.relay-token');
+  if (existsSync(tokenFile)) {
+    const existing = readFileSync(tokenFile, 'utf8').trim();
+    if (existing) {
+      safeChmod(tokenFile, 0o600);
+      return { token: existing, created: false, file: tokenFile };
+    }
+  }
+  const token = randomBytes(32).toString('hex');
+  writeFileAtomic(tokenFile, `${token}\n`, { mode: 0o600, dirMode: 0o700 });
+  return { token, created: true, file: tokenFile };
+}
+
+export function writeWebhookSecret(filePath, secret) {
+  if (!filePath) throw new Error('missing_webhook_secret_file');
+  const trimmed = String(secret || '').trim();
+  if (!trimmed) return null;
+  writeFileAtomic(filePath, `${trimmed}\n`, { mode: 0o600, dirMode: 0o700 });
+  return filePath;
+}
+
+export function runPreflight({ repoDir = REPO_ROOT, nodeVersion = process.versions.node } = {}) {
+  const issues = [];
+  const warnings = [];
+  const major = Number(String(nodeVersion).split('.')[0]);
+  if (!Number.isFinite(major) || major < 18) {
+    issues.push(`Node.js >= 18 is required (found ${nodeVersion}).`);
+  } else if (major < 20) {
+    warnings.push(`Node.js ${nodeVersion} works, but Node.js >= 20 is recommended.`);
+  }
+
+  const requiredFiles = [
+    'src/relay-core.mjs',
+    'src/local-relay.mjs',
+    'src/media.mjs',
+    'src/bindings.mjs',
+    'src/fs-utils.mjs',
+    'src/qr-terminal.mjs',
+    'scripts/bridge.mjs',
+    'adapters/mcp-server.mjs',
+  ];
+  for (const rel of requiredFiles) {
+    if (!existsSync(join(repoDir, rel))) {
+      issues.push(`Missing required file: ${rel}`);
+    }
+  }
+
+  const tokenFile = join(repoDir, '.relay-token');
+  if (process.platform !== 'win32' && existsSync(tokenFile)) {
+    const mode = statSync(tokenFile).mode & 0o777;
+    if ((mode & 0o077) !== 0) {
+      warnings.push(`.relay-token permissions are ${mode.toString(8)}; tightening to 600 is recommended.`);
+    }
+  }
+
+  return { ok: issues.length === 0, nodeVersion, issues, warnings };
+}
+
+export function parseEnvFile(filePath) {
+  if (!existsSync(filePath)) return {};
+  const out = {};
+  const lines = readFileSync(filePath, 'utf8').split(/\r?\n/);
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq === -1) continue;
+    const k = line.slice(0, eq).trim();
+    const v = line.slice(eq + 1).trim();
+    if (k) out[k] = v;
+  }
+  return out;
+}
+
+export function writeBridgeEnv(filePath, config) {
+  // Never store RELAY_TOKEN, bot_token, WEBHOOK_SECRET, or any secret key in bridge.env!
+  const lines = [
+    '# Generated by wechat-agent-bridge setup (non-secret runtime config)',
+    '# Secrets stay in .relay-token / .webhook-secret (0600) and are never written here.',
+  ];
+  for (const [k, v] of Object.entries(config)) {
+    if (isSecretEnvKey(k) || v === undefined || v === null) continue;
+    lines.push(`${k}=${String(v).replace(/[\r\n]/g, '')}`);
+  }
+  writeFileAtomic(filePath, `${lines.join('\n')}\n`, { mode: 0o600, dirMode: 0o700 });
+  return filePath;
+}
+
+export function approvePendingSender({ envFile, pendingFile, userId, ownerUserId = '' }) {
+  if (!userId || typeof userId !== 'string') throw new Error('missing_user_id');
+  const trimmed = userId.trim();
+  const cfg = parseEnvFile(envFile);
+  const current = parseAllowlist(cfg.ALLOWED_USER_IDS) || new Set();
+  if (ownerUserId) current.add(ownerUserId);
+  current.add(trimmed);
+  cfg.ALLOWED_USER_IDS = [...current].join(',');
+  writeBridgeEnv(envFile, cfg);
+  const pending = new PendingSendersStore(pendingFile);
+  pending.remove(trimmed);
+  return { allowed: [...current] };
+}
+
+export async function pollLoginUntilConfirmed({
+  qrcode,
+  checkStatus,
+  timeoutMs = 300_000,
+  intervalMs = 2000,
+  onState = () => {},
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  now = Date.now,
+}) {
+  if (!qrcode) throw new Error('missing_qrcode');
+  const deadline = now() + timeoutMs;
+  let lastState = '';
+  let redirectHost = '';
+  while (now() < deadline) {
+    const res = await checkStatus(qrcode, { redirectHost });
+    const state = String(res?.status || 'unknown').toLowerCase();
+    if (state === 'scaned_but_redirect' && res?.redirect_host) {
+      redirectHost = String(res.redirect_host).trim();
+    }
+    if (state !== lastState) {
+      lastState = state;
+      onState(state, res);
+    }
+    if (state === 'confirmed' && res?.logged_in) {
+      return { ok: true, ...res };
+    }
+    if (state === 'expired' || state === 'canceled' || state === 'cancelled') {
+      return { ok: false, status: state };
+    }
+    await sleep(intervalMs);
+  }
+  return { ok: false, status: 'timeout' };
+}
+
+export async function waitForOwnerFirstMessage({
+  pollOnce,
+  readInbox,
+  expectedOwnerId = '',
+  timeoutMs = 120_000,
+  intervalMs = 2000,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  now = Date.now,
+}) {
+  const deadline = now() + timeoutMs;
+  while (now() < deadline) {
+    const p = await pollOnce();
+    if (p?.ok) {
+      const inbox = await readInbox();
+      const msgs = Array.isArray(inbox?.messages) ? inbox.messages : [];
+      if (msgs.length > 0) {
+        const matched = expectedOwnerId
+          ? msgs.find((m) => m.from_user_id === expectedOwnerId) || msgs[0]
+          : msgs[0];
+        if (matched?.from_user_id) {
+          return {
+            ok: true,
+            owner_user_id: matched.from_user_id,
+            has_context_token: Boolean(matched.context_token),
+            message_count: msgs.length,
+          };
+        }
+      }
+    }
+    await sleep(intervalMs);
+  }
+  return { ok: false, reason: 'timeout' };
+}
+
+function parseCliArgs(argv) {
+  const opts = { _: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const cur = argv[i];
+    if (cur.startsWith('--')) {
+      const key = cur.slice(2);
+      const next = argv[i + 1];
+      if (!next || next.startsWith('--')) opts[key] = true;
+      else { opts[key] = next; i++; }
+    } else {
+      opts._.push(cur);
+    }
+  }
+  return opts;
+}
+
+// ---- interactive runtime -----------------------------------------------
+
+async function relayJson(relayUrl, token, path, method = 'GET', body) {
+  const headers = { 'content-type': 'application/json' };
+  if (token) headers.authorization = `Bearer ${token}`;
+  const res = await fetch(`${relayUrl}${path}`, {
+    method,
+    headers,
+    body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined,
+  });
+  const data = await res.json().catch(() => null);
+  return { status: res.status, data };
+}
+
+async function isRelayHealthy(relayUrl) {
+  try {
+    const res = await fetch(`${relayUrl}/health`);
+    const data = await res.json();
+    return { up: res.ok && Boolean(data?.ok), data };
+  } catch {
+    return { up: false, data: null };
+  }
+}
+
+async function ensureLocalRelayRunning({ repoDir, binding, port, stateDir, logDir }) {
+  const relayUrl = `http://127.0.0.1:${port}`;
+  const first = await isRelayHealthy(relayUrl);
+  if (first.up) return { started: false, relayUrl, health: first.data };
+
+  mkdirSync(logDir, { recursive: true, mode: 0o700 });
+  const child = spawn(process.execPath, [join(repoDir, 'src', 'local-relay.mjs')], {
+    cwd: repoDir,
+    detached: true,
+    stdio: 'ignore',
+    env: {
+      ...process.env,
+      BINDING: binding,
+      PORT: String(port),
+      RELAY_STATE_DIR: stateDir,
+      MUSE_WECHAT_RELAY_DIR: repoDir,
+    },
+  });
+  child.unref();
+
+  for (let i = 0; i < 20; i++) {
+    await new Promise((r) => setTimeout(r, 250));
+    const check = await isRelayHealthy(relayUrl);
+    if (check.up) {
+      writeFileSync(join(logDir, 'local-relay.pid'), `${child.pid}\n`, { mode: 0o600 });
+      return { started: true, pid: child.pid, relayUrl, health: check.data };
+    }
+  }
+  throw new Error(`local-relay failed to become healthy on ${relayUrl}`);
+}
+
+function startBridgeDetached({ repoDir, binding, envConfig, logDir }) {
+  mkdirSync(logDir, { recursive: true, mode: 0o700 });
+  const child = spawn(process.execPath, [join(repoDir, 'scripts', 'bridge.mjs')], {
+    cwd: repoDir,
+    detached: true,
+    stdio: 'ignore',
+    env: {
+      ...process.env,
+      ...envConfig,
+      BINDING: binding,
+      MUSE_WECHAT_RELAY_DIR: repoDir,
+    },
+  });
+  child.unref();
+  writeFileSync(join(logDir, 'bridge.pid'), `${child.pid}\n`, { mode: 0o600 });
+  return { pid: child.pid };
+}
+
+async function interactiveLoginAndBind({ rl, relayUrl, token }) {
+  const whoBefore = await relayJson(relayUrl, token, '/whoami');
+  if (whoBefore.data?.logged_in) {
+    console.log(`\n[登录状态] 已登录（bot 尾号: ${whoBefore.data.bot_tail || '未知'}，主人 ID: ${whoBefore.data.owner_user_id || '待绑定'}）`);
+    const reuse = (await rl.question('保留当前登录态？[Y/n]: ')).trim().toLowerCase();
+    if (!reuse || reuse === 'y' || reuse === 'yes') {
+      return { ownerUserId: whoBefore.data.owner_user_id || '', botTail: whoBefore.data.bot_tail || '' };
+    }
+  }
+
+  console.log('\n[步骤 1/3] 申请微信 ClawBot 登录二维码...');
+  const qrRes = await relayJson(relayUrl, token, '/login/qr', 'POST', {});
+  if (!qrRes.data?.ok || !qrRes.data?.qrcode) {
+    throw new Error(`获取二维码失败: ${qrRes.data?.error || qrRes.status}`);
+  }
+  const qrcode = qrRes.data.qrcode;
+  const qrContent = qrRes.data.qrcode_img_content || '';
+
+  console.log('\n请使用【你本人的微信】扫码登录（二维码有效期约 300 秒）：');
+  if (qrContent) {
+    try {
+      console.log('');
+      console.log(renderQrTerminal(qrContent));
+      console.log('');
+    } catch { /* fallback to URL only */ }
+    console.log(`  扫码链接: ${qrContent}`);
+  }
+  console.log('  提示：确认登录后状态为瞬态，脚本已开始持续轮询，请勿关闭窗口。');
+
+  const loginResult = await pollLoginUntilConfirmed({
+    qrcode,
+    checkStatus: async (q, { redirectHost } = {}) => {
+      const qs = new URLSearchParams({ qrcode: q });
+      if (redirectHost) qs.set('redirect_host', redirectHost);
+      const r = await relayJson(relayUrl, token, `/login/status?${qs}`);
+      return r.data;
+    },
+    onState: (state, res) => {
+      if (state === 'wait') console.log('  -> 等待扫码...');
+      else if (state === 'scaned' || state === 'scanned') console.log('  -> 已扫码，请在手机微信上点确认...');
+      else if (state === 'scaned_but_redirect') console.log(`  -> 已扫码（跨机房重定向至 ${res?.redirect_host || '目标节点'}），等待手机确认...`);
+      else if (state === 'confirmed') console.log('  -> 登录成功！会话已安全落盘（bot_token 不输出）。');
+      else console.log(`  -> 状态更新: ${state}`);
+    },
+  });
+
+  if (!loginResult.ok) {
+    throw new Error(`扫码未完成（状态: ${loginResult.status}），请重新运行 ./setup.sh`);
+  }
+
+  let ownerUserId = loginResult.ilink_user_id || '';
+  const botTail = loginResult.bot_tail || '';
+  console.log(`\n[步骤 2/3] 主人绑定验证（bot 尾号: ${botTail || '未知'}）`);
+  console.log('现在请用你的微信给刚绑定的 ClawBot 发一条任意文字（如“你好”），用于：');
+  console.log('  1) 验证入站链路通畅；2) 缓存 context_token 以支持主动推送 (/push)。');
+  const doWait = (await rl.question('现在等待首条微信消息？[Y/n]: ')).trim().toLowerCase();
+  if (!doWait || doWait === 'y' || doWait === 'yes') {
+    console.log('  正在等待你的首条微信消息（最多 120 秒）...');
+    const bound = await waitForOwnerFirstMessage({
+      pollOnce: async () => (await relayJson(relayUrl, token, '/poll', 'POST', {})).data,
+      readInbox: async () => (await relayJson(relayUrl, token, '/inbox')).data,
+      expectedOwnerId: ownerUserId,
+      timeoutMs: 120_000,
+    });
+    if (bound.ok) {
+      if (!ownerUserId) ownerUserId = bound.owner_user_id;
+      console.log(`  -> 主人绑定已确认！owner_user_id=${ownerUserId}，context_token=${bound.has_context_token ? '已缓存' : '未捕获'}`);
+    } else {
+      console.log('  -> 等待超时，可稍后发消息再验证主动推送。');
+    }
+  }
+
+  return { ownerUserId, botTail };
+}
+
+async function runCli() {
+  const opts = parseCliArgs(process.argv.slice(2));
+  const cmd = (opts._[0] || 'setup').toLowerCase();
+  const binding = opts.binding || process.env.BINDING || 'default';
+  const paths = resolveBindingPaths({ repoDir: REPO_ROOT, binding });
+  const existingCfg = parseEnvFile(paths.envFile);
+  const port = Number(opts.port || process.env.PORT || existingCfg.PORT || paths.defaultPort);
+  const relayUrl = (process.env.RELAY_URL || `http://127.0.0.1:${port}`).replace(/\/+$/, '');
+
+  if (cmd === 'preflight') {
+    const res = runPreflight({ repoDir: REPO_ROOT });
+    console.log(JSON.stringify(res, null, 2));
+    process.exit(res.ok ? 0 : 1);
+  }
+
+  if (cmd === 'bindings') {
+    console.log(JSON.stringify({ bindings: listBindings(REPO_ROOT) }, null, 2));
+    return;
+  }
+
+  if (cmd === 'prune-media') {
+    const maxAgeDays = Number(opts.days ?? 7);
+    const maxBytes = Number(opts['max-mb'] ?? 500) * 1024 * 1024;
+    const res = pruneMediaDir({ dir: paths.mediaDir, maxAgeDays, maxBytes });
+    console.log(JSON.stringify({ binding: paths.name, media_dir: paths.mediaDir, ...res }, null, 2));
+    return;
+  }
+
+  if (cmd === 'requeue') {
+    const dl = new DeadLetterStore(paths.deadLetterFile);
+    const rq = new RequeueStore(paths.requeueFile);
+    if (opts.list || opts.dry) {
+      console.log(JSON.stringify({
+        binding: paths.name,
+        dead_letter_count: dl.list().length,
+        requeue_pending_count: rq.list().length,
+        items: dl.list(),
+      }, null, 2));
+      return;
+    }
+    const targetId = opts._[1] || null;
+    const taken = dl.take(targetId);
+    const enqueued = rq.enqueue(taken);
+    console.log(JSON.stringify({
+      binding: paths.name,
+      requeued: enqueued,
+      requeue_file: paths.requeueFile,
+      message_ids: taken.map((m) => m.message_id),
+    }, null, 2));
+    return;
+  }
+
+  if (cmd === 'status' || cmd === 'health') {
+    const health = await isRelayHealthy(relayUrl);
+    const pending = new PendingSendersStore(paths.pendingSendersFile).list();
+    const deadCount = new DeadLetterStore(paths.deadLetterFile).list().length;
+    const requeueCount = new RequeueStore(paths.requeueFile).list().length;
+    const alertExists = existsSync(paths.sessionAlertFile);
+    console.log(JSON.stringify({
+      binding: paths.name,
+      relay_url: relayUrl,
+      relay_up: health.up,
+      health: health.data,
+      session_expired_alert: alertExists,
+      adapter: existingCfg.ADAPTER || '(not configured)',
+      whitelist: existingCfg.ALLOWED_USER_IDS || '(owner-only default)',
+      pending_senders_count: pending.length,
+      dead_letter_count: deadCount,
+      requeue_pending_count: requeueCount,
+    }, null, 2));
+    process.exit(health.up && health.data?.logged_in ? 0 : 1);
+  }
+
+  if (cmd === 'whitelist') {
+    const pending = new PendingSendersStore(paths.pendingSendersFile).list();
+    console.log(JSON.stringify({
+      binding: paths.name,
+      allowed_user_ids: existingCfg.ALLOWED_USER_IDS || '(owner-only default)',
+      pending_senders: pending,
+    }, null, 2));
+    return;
+  }
+
+  if (cmd === 'approve') {
+    const target = opts._[1];
+    if (!target) {
+      console.error('Usage: node scripts/setup.mjs approve <user_id> [--binding <name>]');
+      process.exit(1);
+    }
+    const tokenInfo = ensureRelayToken(paths.baseDir);
+    let ownerUserId = '';
+    try {
+      const who = await relayJson(relayUrl, tokenInfo.token, '/whoami');
+      ownerUserId = who.data?.owner_user_id || '';
+    } catch { /* relay might be offline */ }
+    const res = approvePendingSender({
+      envFile: paths.envFile,
+      pendingFile: paths.pendingSendersFile,
+      userId: target,
+      ownerUserId,
+    });
+    console.log(`[${paths.name}] Approved ${target}. Current ALLOWED_USER_IDS: ${res.allowed.join(',')}`);
+    console.log('Restart bridge to apply updated whitelist.');
+    return;
+  }
+
+  // Interactive setup or login
+  const pre = runPreflight({ repoDir: REPO_ROOT });
+  if (!pre.ok) {
+    console.error('Preflight failed:\n- ' + pre.issues.join('\n- '));
+    process.exit(1);
+  }
+  for (const w of pre.warnings) console.warn(`Warning: ${w}`);
+
+  console.log(`\n[账号实例] binding=${paths.name} | port=${port} | state=${paths.stateDir}`);
+  const tokenInfo = ensureRelayToken(paths.baseDir);
+  console.log(tokenInfo.created
+    ? `[凭证] 已生成随机 RELAY_TOKEN 并写入 ${tokenInfo.file} (0600，不输出明文)。`
+    : `[凭证] 已复用现有 ${tokenInfo.file} (0600)。`);
+
+  const relayInfo = await ensureLocalRelayRunning({
+    repoDir: REPO_ROOT,
+    binding: paths.name,
+    port,
+    stateDir: paths.stateDir,
+    logDir: paths.runDir,
+  });
+  console.log(relayInfo.started
+    ? `[中转] 本机中转已启动于 ${relayInfo.relayUrl} (pid=${relayInfo.pid})`
+    : `[中转] 本机中转已在运行于 ${relayInfo.relayUrl}`);
+
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const { ownerUserId } = await interactiveLoginAndBind({
+      rl,
+      relayUrl: relayInfo.relayUrl,
+      token: tokenInfo.token,
+    });
+
+    if (cmd === 'login') {
+      console.log('\n登录与主人绑定流程完成。');
+      return;
+    }
+
+    console.log('\n[步骤 3/3] 白名单确认与 AI 适配器选择');
+    console.log(`当前主人 ID: ${ownerUserId || '(未获取到，将在首条消息后按 /whoami 匹配)'}`);
+    console.log('白名单模式：默认仅允许主人本人，陌生人消息会被直接丢弃并记入待批名单（不含正文）。');
+    const extraWhitelist = (await rl.question('如需放行其他微信 ID，请逗号分隔输入（直接回车 = 仅主人）: ')).trim();
+    const allowedUsers = extraWhitelist
+      ? [...new Set([ownerUserId, ...extraWhitelist.split(',').map((s) => s.trim())].filter(Boolean))].join(',')
+      : '';
+
+    console.log('\n选择要接入的 AI 适配器（全 AI 通用，随时可换）：');
+    console.log('  1) file    — 通用文件收发（Codex / Claude Code / Gemini / 任意能读写文件的 Agent）');
+    console.log('  2) webhook — HTTP 回调 + HMAC 签名（OpenClaw / Grok / 自研服务 / 云函数）');
+    console.log('  3) muse    — Muse .inbox-seen.jsonl 兼容模式');
+    console.log('  4) mcp     — MCP Server stdio 工具模式（Claude Code / Cursor / Codex / Gemini CLI）');
+    const choice = (await rl.question('请选择 [1/2/3/4，默认 1]: ')).trim() || '1';
+    const adapter = choice === '2' || choice === 'webhook'
+      ? 'webhook'
+      : (choice === '3' || choice === 'muse'
+        ? 'muse'
+        : (choice === '4' || choice === 'mcp' ? 'mcp' : 'file'));
+
+    const envConfig = {
+      BINDING: paths.name,
+      PORT: String(port),
+      RELAY_URL: relayInfo.relayUrl,
+      ADAPTER: adapter,
+      MERGE_WINDOW_MS: '3000',
+      DOWNLOAD_MEDIA: '1',
+      ENABLE_TYPING: '1',
+      PRE_SEND_RECHECK: '1',
+      ALLOWED_USER_IDS: allowedUsers,
+    };
+
+    if (adapter === 'webhook') {
+      envConfig.WEBHOOK_URL = (await rl.question('请输入 WEBHOOK_URL: ')).trim();
+      const hasSecret = (await rl.question('是否配置 WEBHOOK_SECRET 签名密钥？[Y/n]: ')).trim().toLowerCase();
+      if (!hasSecret || hasSecret === 'y' || hasSecret === 'yes') {
+        const secretVal = (await rl.question('请输入 WEBHOOK_SECRET: ')).trim();
+        if (secretVal) {
+          writeWebhookSecret(paths.webhookSecretFile, secretVal);
+          console.log(`WEBHOOK_SECRET 已独立写入 ${paths.webhookSecretFile} (0600，不写入 bridge.env)。`);
+        }
+      }
+    }
+
+    writeBridgeEnv(paths.envFile, envConfig);
+    console.log(`配置已写入 ${paths.envFile} (0600)。`);
+
+    if (adapter === 'mcp') {
+      console.log('\n已选择 MCP 模式！在你的 MCP 客户端配置中加入：');
+      console.log(JSON.stringify({
+        mcpServers: {
+          [`wechat-${paths.name}`]: {
+            command: 'node',
+            args: [join(REPO_ROOT, 'adapters', 'mcp-server.mjs')],
+            env: { BINDING: paths.name, PORT: String(port) },
+          },
+        },
+      }, null, 2));
+    } else {
+      const launch = (await rl.question('立即在后台启动通用桥 scripts/bridge.mjs？[Y/n]: ')).trim().toLowerCase();
+      if (!launch || launch === 'y' || launch === 'yes') {
+        const started = startBridgeDetached({
+          repoDir: REPO_ROOT,
+          binding: paths.name,
+          envConfig,
+          logDir: paths.runDir,
+        });
+        console.log(`通用桥已启动 (binding=${paths.name}, adapter=${adapter}, pid=${started.pid})。`);
+      }
+    }
+
+    console.log('\n全部就绪！常用运维命令：');
+    console.log(`  npm run health -- --binding ${paths.name}       # 检查状态`);
+    console.log('  npm run bindings                               # 查看全部多账号实例');
+    console.log(`  npm run whitelist -- --binding ${paths.name}    # 查看白名单与待批陌生人`);
+    console.log(`  npm run prune-media -- --binding ${paths.name}  # 清理旧媒体文件`);
+  } finally {
+    rl.close();
+  }
+}
+
+if (isMainModule(import.meta.url)) {
+  runCli().catch((e) => {
+    console.error(`Setup error: ${e.message}`);
+    process.exit(1);
+  });
+}
