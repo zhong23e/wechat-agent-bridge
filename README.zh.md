@@ -31,29 +31,31 @@
 
 <a href="docs/assets/real-wechat-demo.png"><img src="docs/assets/real-wechat-demo.png" alt="微信实拍：Muse 回复问候，另一个请求自动回传了一份 20 字节的文本文件" width="650"></a>
 
-**升级：** 同步更新并重启现有的中转和桥，保留绑定与登录状态。先让旧任务完成，再用新任务验收。详见[文件投递指南](docs/muse-wake.md#9-普通文件任务的接单与投递状态)。
+**升级或回滚？** 按[升级与回滚](docs/upgrade.md#简体中文)保留绑定、登录和任务状态。会话仍有效就不用重新扫码。
 
 ## 快速开始
 
-**准备：** 运行 `node -v`。需要 Node.js ≥18，建议使用 [Node.js LTS](https://nodejs.org/)。
+**准备：** 安装 [Node.js 24 LTS](https://nodejs.org/)，用 `node -v` 检查。CLI 最低接受 Node.js 18，但新装请用仍受维护的 LTS。不需要安装第三方 npm 运行时依赖。
 
-**1. 在项目根目录启动向导。**
-
-```powershell
-# Windows PowerShell
-node scripts/setup.mjs
-```
+**1. 获取稳定版源码。** 从 [v2.0 发布页](https://github.com/zhong23e/wechat-agent-bridge/releases/tag/v2.0)下载[源码 ZIP](https://github.com/zhong23e/wechat-agent-bridge/archive/refs/tags/v2.0.zip)并解压，在终端进入有 `package.json` 的文件夹。装了 Git 也可以：
 
 ```bash
-# macOS / Linux
-./setup.sh
+git clone --depth 1 --branch v2.0 https://github.com/zhong23e/wechat-agent-bridge.git
+cd wechat-agent-bridge
 ```
 
-也可以在任意平台使用 `npm run setup`。如果把安装交给自己的 AI 助手，先让它读 [AGENTS.md](AGENTS.md)，由你本人确认扫码。
+**2. 在项目根目录预检并启动向导。** Windows、macOS、Linux 命令相同：
 
-**2. 扫描终端二维码。** 用自己的微信扫码并确认，从微信给机器人单独发一句「你好」。向导会绑定主人并验证收件。询问是否放行其他微信 ID 时，直接回车保留仅主人模式。
+```bash
+npm run preflight
+npm run setup
+```
 
-**3. 选择后端并发一条普通消息验证。**
+预检应显示 `"ok": true`。如果 PowerShell 拦截 npm 脚本，改用 `npm.cmd run preflight` 和 `npm.cmd run setup`。如果让 AI 辅助安装，先让它读 [AGENTS.md](AGENTS.md)。扫码确认由你本人完成。
+
+**3. 绑定自己的微信。** 手机扫码并确认，按向导提示给机器人发一句「你好」。白名单提示时直接回车即可保持仅主人模式。
+
+**4. 接入 Agent，验收第一条回复。**
 
 | 选项 | 模式 | 接下来做什么 |
 | :---: | --- | --- |
@@ -66,7 +68,7 @@ node scripts/setup.mjs
 npm run health
 ```
 
-确认 `relay_up: true` 和 `logged_in: true`，再在手机微信确认收到助手回复。健康状态只能确认中转和登录，不能代替后端回包验证。
+确认 `relay_up: true` 和 `logged_in: true`，再用自己的微信给机器人发「请回复 bridge-ok」。**同一个微信窗口**收到你接入的 Agent 回复 `bridge-ok` 才算跑通。健康检查只证明中转和登录；如果健康但不回，先确认所选后端正在运行并指向同一个绑定，再查看[真机验收清单](docs/real-device-checklist.md)。
 
 ## 架构
 
@@ -152,6 +154,10 @@ npm run send-media -- --image ./pic.png --text "刚导出的图" --push
 | `npm test` | 运行离线自动化测试，无需微信登录或 API 密钥。 |
 
 首次接入真实账号前，按[真机清单](docs/real-device-checklist.md)逐项检查。更多接入细节见 [AGENTS.md](AGENTS.md)、[Muse 唤醒及探针](docs/muse-wake.md)和[改动记录](CHANGELOG.md)。
+
+## 反馈与贡献
+
+先读[贡献说明](CONTRIBUTING.md)。普通问题请[提交脱敏反馈](https://github.com/zhong23e/wechat-agent-bridge/issues/new/choose)，安全漏洞请[私密报告](SECURITY.md)。
 
 ## 参考与致谢
 

@@ -1,0 +1,55 @@
+name: Bug report / 问题反馈
+description: Report a reproducible non-security bug / 提交可复现的普通问题
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. For a vulnerability, use [private reporting](https://github.com/zhong23e/wechat-agent-bridge/security/advisories/new).
+        这里会公开。安全漏洞请走[私密报告](https://github.com/zhong23e/wechat-agent-bridge/security/advisories/new)。不要贴日志原文、凭证、登录二维码、会话文件、账号 ID 或聊天截图。
+  - type: input
+    id: bridge-version
+    attributes:
+      label: Bridge version or commit / 桥版本或提交
+      placeholder: v2.0
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS and Node.js version / 系统及 Node.js 版本
+      placeholder: Windows 11; Node.js 24.x
+    validations:
+      required: true
+  - type: dropdown
+    id: adapter
+    attributes:
+      label: Adapter / 接入方式
+      options:
+        - File
+        - Webhook
+        - Muse
+        - MCP
+        - Not applicable / 不适用
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Sanitized reproduction steps / 脱敏复现步骤
+      description: Use synthetic messages. Mention the failing step and a non-sensitive error code, if any. / 用合成消息描述步骤，可附不敏感错误码。
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected vs. actual result / 预期和实际
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Public-report check / 公开前检查
+      options:
+        - label: I removed credentials, QR codes, account IDs, raw logs, and private content. / 我已移除凭证、二维码、账号 ID、原始日志和私聊内容。
+          required: true

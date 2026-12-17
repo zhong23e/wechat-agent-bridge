@@ -31,29 +31,31 @@ New file-mode requests receive a task ID. The owner can check a task with `/stat
 
 <a href="docs/assets/real-wechat-demo.png"><img src="docs/assets/real-wechat-demo.png" alt="WeChat screenshots: Muse replied to a greeting; a separate request automatically returned one 20-byte text file" width="650"></a>
 
-**Upgrading:** Update and restart both the existing relay and bridge, keeping the current binding and login state. Let old tasks finish first; verify with new requests. See the [file-delivery guide](docs/muse-wake.md#9-普通文件任务的接单与投递状态).
+**Upgrading or rolling back?** Follow the [upgrade and rollback guide](docs/upgrade.md#english) to preserve your binding, login, and delivery state. No new QR scan is needed while the session is valid.
 
 ## Quick start
 
-**Prerequisite:** Run `node -v`. Node.js ≥18 is required; [Node.js LTS](https://nodejs.org/) is recommended.
+**Prerequisite:** Install [Node.js 24 LTS](https://nodejs.org/) and check `node -v`. The CLI’s minimum is Node.js 18, but use a maintained LTS for a new installation. There are no npm runtime dependencies to install.
 
-**1. Start the setup wizard from the project root.**
-
-```powershell
-# Windows PowerShell
-node scripts/setup.mjs
-```
+**1. Get the stable source.** [Download the v2.0 ZIP](https://github.com/zhong23e/wechat-agent-bridge/archive/refs/tags/v2.0.zip) from [Releases](https://github.com/zhong23e/wechat-agent-bridge/releases/tag/v2.0), extract it, and open the extracted folder containing `package.json` in your terminal. Or clone the same release:
 
 ```bash
-# macOS / Linux
-./setup.sh
+git clone --depth 1 --branch v2.0 https://github.com/zhong23e/wechat-agent-bridge.git
+cd wechat-agent-bridge
 ```
 
-`npm run setup` also works on all platforms. If you ask your assistant to handle setup, have it read [AGENTS.md](AGENTS.md) first and complete the QR sign-in yourself.
+**2. Check the environment and start the wizard from that folder.** The commands are the same on Windows, macOS, and Linux:
 
-**2. Scan the terminal QR code.** Scan and confirm in your own WeChat app, then send the bot a message such as "hello". The wizard binds you as the owner and checks the inbox. Press Enter when asked to allow additional WeChat IDs to keep the owner-only default.
+```bash
+npm run preflight
+npm run setup
+```
 
-**3. Choose a backend and send a normal message to verify it.**
+Preflight should report `"ok": true`. If PowerShell blocks the npm script shim, use `npm.cmd run preflight` and `npm.cmd run setup` instead. If an assistant helps with setup, have it read [AGENTS.md](AGENTS.md) first. You must complete the QR confirmation yourself.
+
+**3. Bind your WeChat account.** Scan and confirm in your WeChat app, then send the bot a message such as “hello” when the wizard asks. Press Enter at the allowlist prompt to keep the owner-only default.
+
+**4. Connect your agent and verify the first reply.**
 
 | Option | Mode | Next step |
 | :---: | --- | --- |
@@ -66,7 +68,7 @@ node scripts/setup.mjs
 npm run health
 ```
 
-Look for `relay_up: true` and `logged_in: true`, then verify that your assistant actually replies in WeChat. The health check confirms the relay and login, not the backend round trip.
+Look for `relay_up: true` and `logged_in: true`. Then send `Reply with bridge-ok` from your own WeChat to the bot. Success means seeing `bridge-ok` from your connected agent in the **same chat**, not merely passing the health check. If the relay is healthy but there is no reply, verify that your selected backend is running and attached to the same binding; see the [real-device checklist](docs/real-device-checklist.md).
 
 ## Architecture
 
@@ -152,6 +154,10 @@ npm run send-media -- --image ./pic.png --text "Freshly exported chart" --push
 | `npm test` | Run the offline automated tests without a WeChat login or API key. |
 
 Before binding a live account, follow the [real-device checklist](docs/real-device-checklist.md). See [AGENTS.md](AGENTS.md), the [Muse hook and probe guide](docs/muse-wake.md), and the [changelog](CHANGELOG.md) for setup and implementation details.
+
+## Contributing and support
+
+Read the [contribution guide](CONTRIBUTING.md), file a [sanitized bug report](https://github.com/zhong23e/wechat-agent-bridge/issues/new/choose), or [report a vulnerability privately](SECURITY.md).
 
 ## References and acknowledgments
 
