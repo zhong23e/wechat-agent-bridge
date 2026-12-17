@@ -10,6 +10,8 @@
 
 [Quick start](#quick-start) · [Architecture](#architecture) · [Three measured routes](#three-measured-routes) · [FAQ](#faq) · [Changelog](CHANGELOG.md)
 
+<a href="docs/assets/agent-bridge-overview.png"><img src="docs/assets/agent-bridge-overview.png" alt="Architecture diagram: WeChat and your existing AI agent communicate through the open-source bridge" width="760"></a>
+
 ## Features
 
 | Feature | How it works |
@@ -26,6 +28,8 @@
 New file-mode requests receive a task ID. The owner can check a task with `/status`; the bridge can continue looking for a completed reply in the background, even when no new message arrives. Attachment delivery uses the original private chat. If WeChat does not confirm a submitted send, the bridge keeps the output and does not resend automatically.
 
 **Real-device check:** One new test request returned a single 20-byte text attachment automatically in WeChat. The file contents, `/status`, and a slow task were not checked in that run. This is separate from the three route timings below.
+
+<a href="docs/assets/real-wechat-demo.png"><img src="docs/assets/real-wechat-demo.png" alt="WeChat screenshots: Muse replied to a greeting; a separate request automatically returned one 20-byte text file" width="650"></a>
 
 **Upgrading:** Update and restart both the existing relay and bridge, keeping the current binding and login state. Let old tasks finish first; verify with new requests. See the [file-delivery guide](docs/muse-wake.md#9-普通文件任务的接单与投递状态).
 

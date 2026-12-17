@@ -10,6 +10,8 @@
 
 [快速开始](#快速开始) · [架构](#架构) · [三条实测路线](#三条实测路线) · [FAQ](#faq) · [改动记录](CHANGELOG.md)
 
+<a href="docs/assets/agent-bridge-overview.png"><img src="docs/assets/agent-bridge-overview.png" alt="架构示意：微信与现有 AI Agent 通过开源桥双向通信" width="760"></a>
+
 ## 特性
 
 | 能力 | 实现 |
@@ -26,6 +28,8 @@
 文件模式收到新任务时会返回任务号，主人可发送 `/status` 查询。即使微信没有新消息，桥也会继续在后台等完整回件。附件只发回原私聊；提交后如果没有收到微信上游确认，桥会保留产物，不自动补发。
 
 **真机验证：** 一次新任务在微信里自动回传了一份 20 字节的文本附件。这次未核对文件内容、`/status` 或慢任务。下方三条路线的测速与这次文件验收独立。
+
+<a href="docs/assets/real-wechat-demo.png"><img src="docs/assets/real-wechat-demo.png" alt="微信实拍：Muse 回复问候，另一个请求自动回传了一份 20 字节的文本文件" width="650"></a>
 
 **升级：** 同步更新并重启现有的中转和桥，保留绑定与登录状态。先让旧任务完成，再用新任务验收。详见[文件投递指南](docs/muse-wake.md#9-普通文件任务的接单与投递状态)。
 
