@@ -1,31 +1,31 @@
 # wechat-agent-bridge
 
-**简体中文** · [English](README.en.md)
+[简体中文](README.zh.md) · **English**
 
 [![Node.js >=18](https://img.shields.io/badge/Node.js-%3E%3D18-339933?logo=nodedotjs&logoColor=white)](package.json)
-[![npm 运行时依赖：0](https://img.shields.io/badge/npm_dependencies-0-475569)](package.json)
+[![npm runtime dependencies: 0](https://img.shields.io/badge/npm_dependencies-0-475569)](package.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
 
-**用手机微信给你的 AI 助手发消息，直接在同一个聊天窗口收回复。** 微信扫码只负责绑定机器人，文件、Webhook、Muse 或 MCP 负责接收和处理消息。
+**Message your AI assistant from WeChat on your phone and get the reply in the same chat.** Scan a QR code to bind the WeChat bot, then connect your assistant through files, a webhook, Muse, or MCP.
 
-[快速开始](#快速开始) · [架构](#架构) · [三条实测路线](#三条实测路线) · [FAQ](#faq) · [改动记录](CHANGELOG.md)
+[Quick start](#quick-start) · [Architecture](#architecture) · [Three measured routes](#three-measured-routes) · [FAQ](#faq) · [Changelog](CHANGELOG.md)
 
-## 特性
+## Features
 
-| 能力 | 实现 |
+| Feature | How it works |
 | --- | --- |
-| **扫码登录，无需公网端口** | 走微信 iLink（ClawBot）通道；本机中转只监听 `127.0.0.1`，通过出站 HTTPS 收发。 |
-| **接入自己的助手** | 文件收发、带可选 HMAC 签名的 Webhook、Muse 兼容模式或 stdio MCP。 |
-| **双向媒体与聊天体验** | 文本、图片、文件与短视频；支持正在输入、引用还原、长回复分段。语音仅支持入站，保留上游可用的转写。 |
-| **连发合并与发送确认** | 滑动合并窗口、派发前短轮询、发送前复查；收到非空 `message_id` 才记成功，支持查看死信与手动重投。 |
-| **默认仅主人，多账号隔离** | 非白名单消息不会交给助手处理；不同绑定隔离会话、白名单和本地数据。 |
-| **轻量运行** | Node.js ≥18，支持 Windows、macOS、Linux，无第三方 npm 运行时依赖。 |
+| **QR login with no public port** | Uses WeChat iLink (ClawBot). The local relay listens only on `127.0.0.1` and reaches WeChat over outbound HTTPS. |
+| **Bring your own assistant** | File inbox and outbox, a webhook with optional HMAC signing, Muse compatibility mode, or stdio MCP. |
+| **Two-way media and chat features** | Text, images, files, and short videos, with typing indicators, restored quotes, and long-reply splitting. Voice is inbound only; upstream transcripts are kept when available. |
+| **Burst merging and send confirmation** | Sliding merge window, short polling before dispatch, and a final check before sending. A send counts as successful only with a non-empty `message_id`. Failed deliveries can be inspected and manually requeued. |
+| **Owner-only by default, isolated accounts** | Messages outside the allowlist never reach the assistant. Each binding keeps its own session, allowlist, and local data. |
+| **Lightweight runtime** | Node.js ≥18 on Windows, macOS, and Linux, with zero third-party npm runtime dependencies. |
 
-## 快速开始
+## Quick start
 
-**准备：** 运行 `node -v`。需要 Node.js ≥18，建议使用 [Node.js LTS](https://nodejs.org/)。
+**Prerequisite:** Run `node -v`. Node.js ≥18 is required; [Node.js LTS](https://nodejs.org/) is recommended.
 
-**1. 在项目根目录启动向导。**
+**1. Start the setup wizard from the project root.**
 
 ```powershell
 # Windows PowerShell
@@ -37,114 +37,114 @@ node scripts/setup.mjs
 ./setup.sh
 ```
 
-也可以在任意平台使用 `npm run setup`。如果把安装交给自己的 AI 助手，先让它读 [AGENTS.md](AGENTS.md)，由你本人确认扫码。
+`npm run setup` also works on all platforms. If you ask your assistant to handle setup, have it read [AGENTS.md](AGENTS.md) first and complete the QR sign-in yourself.
 
-**2. 扫描终端二维码。** 用自己的微信扫码并确认，从微信给机器人单独发一句「你好」。向导会绑定主人并验证收件。询问是否放行其他微信 ID 时，直接回车保留仅主人模式。
+**2. Scan the terminal QR code.** Scan and confirm in your own WeChat app, then send the bot a message such as "hello". The wizard binds you as the owner and checks the inbox. Press Enter when asked to allow additional WeChat IDs to keep the owner-only default.
 
-**3. 选择后端并发一条普通消息验证。**
+**3. Choose a backend and send a normal message to verify it.**
 
-| 选项 | 模式 | 接下来做什么 |
+| Option | Mode | Next step |
 | :---: | --- | --- |
-| `1` | `file` | 让助手读 `bindings/<绑定名>/file-bridge/inbox/` 并按 [AGENTS.md](AGENTS.md) 把回复写入对应的 `outbox/`。下方的 Muse 钩子与一次性测试使用该模式。 |
-| `2` | `webhook` | 填写 `WEBHOOK_URL`；建议配置 HMAC 签名密钥，向导会将其与普通配置分开保存。 |
-| `3` | `muse` | 使用 `.inbox-seen.jsonl` 兼容模式，沿用已有 Muse 值守流程。它不同于下方实测的文件钩子。 |
-| `4` | `mcp` | 把向导打印的 stdio MCP 配置复制给客户端并重启客户端。 |
+| `1` | `file` | Set up your assistant to read `bindings/<binding>/file-bridge/inbox/` and write replies to its `outbox/` as described in [AGENTS.md](AGENTS.md). The Muse hook and one-shot tests below use this mode. |
+| `2` | `webhook` | Enter `WEBHOOK_URL`. HMAC signing is recommended; the wizard stores its signing secret separately from regular configuration. |
+| `3` | `muse` | Use `.inbox-seen.jsonl` compatibility mode with an existing Muse keeper loop. This is separate from the file-hook route measured below. |
+| `4` | `mcp` | Copy the printed stdio MCP configuration into your client and restart the client. |
 
 ```bash
 npm run health
 ```
 
-确认 `relay_up: true` 和 `logged_in: true`，再在手机微信确认收到助手回复。健康状态只能确认中转和登录，不能代替后端回包验证。
+Look for `relay_up: true` and `logged_in: true`, then verify that your assistant actually replies in WeChat. The health check confirms the relay and login, not the backend round trip.
 
-## 架构
+## Architecture
 
 ```text
-手机微信 / ClawBot
-        ↕  iLink HTTPS 长轮询 · CDN 媒体
-本机中转 src/local-relay.mjs（127.0.0.1，处理登录态、游标、媒体和发送确认）
-        ├── scripts/bridge.mjs（白名单、连发合并、发送前复查、回包）
-        │     ├── file → 本地 inbox/outbox → 本地助手或 Muse 唤醒钩子
-        │     │           └── 主人单次测试 → 假后端 / DeepSeek
-        │     ├── webhook → HTTP 回调
-        │     └── muse → .inbox-seen.jsonl 兼容模式
-        └── adapters/mcp-server.mjs → stdio MCP 客户端
+WeChat mobile / ClawBot
+        ↕  iLink HTTPS long polling · CDN media
+Local relay src/local-relay.mjs (127.0.0.1, session, cursor, media, send confirmation)
+        ├── scripts/bridge.mjs (allowlist, burst merge, pre-send check, replies)
+        │     ├── file → local inbox/outbox → local assistant or Muse wake hook
+        │     │           └── owner-only one-shot tests → mock backend / DeepSeek
+        │     ├── webhook → HTTP callback
+        │     └── muse → .inbox-seen.jsonl compatibility mode
+        └── adapters/mcp-server.mjs → stdio MCP client
 ```
 
-先落盘收件箱和去重状态，再推进上游游标。有消息等合并时进行短轮询，到期优先派发；闲置时仍用长轮询。媒体走加密上传／下载，文件名和体积在落盘前校验。详见[架构说明](docs/architecture.md)和 [iLink 协议](docs/ilink-protocol.md)。
+The relay persists the inbox and deduplication state before advancing the upstream cursor. While a burst is buffered, the bridge polls briefly and dispatches as soon as the merge window ends. Idle polling remains long. Media transfers are encrypted, and the relay validates filenames and sizes before writing files. See the [architecture](docs/architecture.md) and [iLink protocol](docs/ilink-protocol.md) notes.
 
-## 三条实测路线
+## Three measured routes
 
-**2026-12-17 · 同一微信桥的真机测试。** 表中为成功样本，单独列出超时；样本少，用来比较当次表现，不是普遍承诺。
+**2026-12-17 · Real-device runs on the same WeChat bridge.** The table counts successful samples; timeouts are reported separately. These are small samples, not performance guarantees.
 
-| 路线 | 成功样本 | 实测（秒） | 本批代表值 | 计时口径 |
+| Route | Successful samples | Observed times (s) | Reported result | Timing window |
 | --- | :---: | --- | ---: | --- |
-| **假后端** `/ai test` | 1 | 4.39 | **4.39 秒** | 桥入队 → 微信上游发送确认 |
-| **DeepSeek** `/ai deepseek-test` | 3 | 6.7 / 5.8 / 6.5 | **6.5 秒**中位数 | 桥入队 → 微信上游发送确认 |
-| **Muse 钩子**（文件适配器） | 3 | 30 / 24 / 32 | **30 秒**中位数 | 微信端发出 → 收到回复的全程 |
+| **Mock backend** `/ai test` | 1 | 4.39 | **4.39 s** | Bridge enqueue → upstream WeChat send confirmation |
+| **DeepSeek** `/ai deepseek-test` | 3 | 6.7 / 5.8 / 6.5 | **6.5 s** median | Bridge enqueue → upstream WeChat send confirmation |
+| **Muse hook** (file adapter) | 3 | 30 / 24 / 32 | **30 s** median | Message sent in WeChat → reply received |
 
-- **假后端是桥接基线。** 该样本中，合并窗口耗时 **3.01 秒**，执行探针到发送确认 **1.38 秒**。模拟超时没有迟到补发，下一条普通消息恢复 Muse。**4.39 秒是一次实测，不是固定下限**，假后端也不调用模型。
-- **DeepSeek 设定为 `deepseek-flash`、关闭思考，最多 64 个输出 tokens。** 三次各用 5 个输入 tokens，输出依次为 **30 / 27 / 11**。换凭据前另有一次约 **10 秒**的超时，没有回复，未计入成功样本。把发送开关命令、等确认再发探针也算进去时，操作者记录的体感耗时为 **13 / 13 / 10.56 秒**，与表内口径分开。
-- **Muse 真机显示了「正在输入」。** 该路线的全程数据包含唤醒、生成和回包；没有单独的唤醒计时，且起止点与桥内日志不同，不做精确差值归因。
-- **派发延迟修复前后：** 相同的「入队 → 后端开始」一段由 **20.35 秒**变为 **3.01 秒**。修复后合并窗口到期会优先派发，不再多等一轮空闲长轮询。
+- **The mock is a bridge baseline.** The sample spent **3.01 s** in the merge window and **1.38 s** from running the probe to send confirmation. A simulated timeout did not produce a late reply, and the next normal message returned to Muse. **4.39 s is one observed result, not a hard lower bound.** No model is called on this route.
+- **DeepSeek used `deepseek-flash` with thinking disabled and a 64-output-token cap.** Each successful run used 5 input tokens and produced **30 / 27 / 11** output tokens, respectively. A separate attempt before the credential was replaced timed out at about **10 s**, returned no reply, and is excluded from the table. The operator also measured **13 / 13 / 10.56 s** when sending the switch command and waiting for its confirmation were included. That is a separate timing window.
+- **WeChat showed the typing indicator for Muse.** Its end-to-end numbers include wake-up, generation, and delivery. No separate wake-up measurements were reported, and this timing window differs from the bridge logs.
+- **Dispatch delay before and after the fix:** the same enqueue-to-backend-start segment fell from **20.35 s** to **3.01 s**. When the merge window ends, the bridge now dispatches buffered input without waiting for an extra idle long poll.
 
-桥内两条探针的日志用 `queued_at_ms`、`model_started_at_ms`、`sent_to_wechat_at_ms` 区分入队、开始执行和上游确认。发送确认不代表对方已经看到；超时或未确认时不把该样本算入成功时延。
+The two probe routes log `queued_at_ms`, `model_started_at_ms`, and `sent_to_wechat_at_ms` for enqueue, backend start, and upstream send confirmation. A confirmation is not a read receipt. Timeouts and unconfirmed sends are not successful latency samples.
 
-### 复现单次切换
+### Reproduce a one-shot switch
 
-在已配好 [Muse 文件钩子](docs/muse-wake.md)的绑定中，由主人单独发命令并等确认，再发一条无私人信息的短文字。
+On a binding configured with the [Muse file hook](docs/muse-wake.md), send the command as the owner, wait for confirmation, then send a short synthetic test message.
 
-| 命令 | 下一条消息 | 之后 |
+| Command | Next message | Afterward |
 | --- | --- | --- |
-| `/ai test` | 只回一条 `【假后端测试】`；无需密钥，不调模型。 | 恢复默认 Muse；可以用 `模拟超时` 验证迟到回包被丢弃。 |
-| `/ai deepseek-test` | 可选付费 API 试验。仅在主人批准并通过私密环境变量注入 `DEEPSEEK_API_KEY` 后使用。只发短文本，不带附件、引用、历史或微信 ID。 | 恢复默认 Muse；失败不重试、不补发。同一部署目录最多 10 次 API 尝试，重启不重置。 |
+| `/ai test` | Exactly one reply labeled `【假后端测试】`. No key or model call is needed. | Muse is restored. Use the literal `模拟超时` to test that a late reply is discarded. |
+| `/ai deepseek-test` | Optional paid API test. Run only with the owner's approval and `DEEPSEEK_API_KEY` injected as a secret environment variable. Only the short text is sent, without attachments, quotes, history, or WeChat IDs. | Muse is restored. Failures are not retried or sent later. There are at most 10 API attempts per deployment directory; restarting does not reset the limit. |
 
-## 安全与数据边界
+## Security and data boundaries
 
-- **登录态与密钥留在部署环境。** 不把会话、`DEEPSEEK_API_KEY`、中转或 Webhook 密钥放进源码、普通配置、命令行历史、日志或部署包。
-- **收到上游确认才记成功。** 上游只返回 `ret: 0`、没有有效 `message_id` 时，不把它算作发送成功。只有先落盘，才推进上游游标。
-- **中转不暴露公网。** 微信 API 和 CDN 的上游地址按微信 HTTPS 白名单校验；另配置的 Webhook 或 DeepSeek 是单独的出站访问。
-- **过期不自动扫码。** 微信会话过期（`-14`）时告警一次，由主人决定何时重新登录；出站语音在各入口拦截。
+- **Keep sessions and keys in the deployment environment.** Do not put sessions, `DEEPSEEK_API_KEY`, relay tokens, or webhook secrets in code, ordinary configuration, shell history, logs, or deployment archives.
+- **Require upstream confirmation.** An upstream `ret: 0` without a valid `message_id` is not a successful send. The upstream cursor advances only after persistence.
+- **Keep the relay private.** The relay binds to loopback. WeChat API and CDN destinations are checked against the WeChat HTTPS allowlist; a configured webhook or DeepSeek is a separate outbound connection.
+- **Require manual re-login.** If the WeChat session expires (`-14`), the bridge alerts once and does not generate a QR code automatically. Outbound voice is blocked.
 
 ## FAQ
 
-**重启机器需要重新扫码吗？** 会话仍有效就不用。先运行 `npm start` 保持本机中转运行，再开一个终端运行 `npm run bridge`。MCP 模式由客户端启动适配器，不用再开同一绑定的收件桥。会话过期则运行 `npm run login`，由本人扫码。
+**Do I need to scan again after a restart?** Not while the session is valid. Leave `npm start` running in one terminal, then run `npm run bridge` in another. In MCP mode, let the client start the adapter rather than starting another inbox consumer for that binding. If the session has expired, run `npm run login` and scan manually.
 
-**可以让家人或同事使用吗？** 默认不转发陌生人的消息。用 `npm run whitelist` 查看待批 ID，执行 `npm run approve -- <对方ID>`，再重启通用桥。
+**Can family or colleagues use my bot?** Unknown senders are ignored by default. Run `npm run whitelist` to find a pending ID, then `npm run approve -- <user_id>` and restart the bridge.
 
-**一台机器能接多个微信账号吗？** 可以，给不同账号指定不同的绑定和端口。例如：
+**Can one machine serve multiple WeChat accounts?** Yes. Use a separate binding and port for each account. For example:
 
 ```bash
 node scripts/setup.mjs --binding work --port 8788
 npm run bindings
 ```
 
-同一个绑定只运行一个负责收件的进程，模型探针切换不需要重新扫码。
+Run one inbox consumer per binding. One-shot backend tests do not require rescanning the QR code.
 
-**能从命令行发图片、文件或短视频吗？** 可以。已缓存会话上下文时，用下面的图片命令；把 `--image` 换成 `--file` 或 `--video` 即可发送对应媒体。不能发送语音条。
+**Can I send an image, file, or short video from the command line?** Yes. If the chat context has already been cached, use the following example and swap `--image` for `--file` or `--video` as needed. Outbound voice notes are not supported.
 
 ```bash
-npm run send-media -- --image ./pic.png --text "刚导出的图" --push
+npm run send-media -- --image ./pic.png --text "Freshly exported chart" --push
 ```
 
-**假后端为什么会比 Muse 快？** 它只跑桥和一个固定测试回复，不执行模型。Muse 钩子在新文件到达后才唤醒助手，还要等生成。不能拿假后端的时间当模型性能指标。
+**Why is the mock backend faster than Muse?** The mock returns a fixed test reply without running a model. The Muse hook wakes the assistant when a file arrives and waits for it to generate a reply. Use the mock to assess bridge overhead, not model performance.
 
-## 运维与开发
+## Operations and development
 
-| 命令 | 用途 |
+| Command | Purpose |
 | --- | --- |
-| `npm run preflight` | 检查 Node 版本、核心文件和本地环境。 |
-| `npm run health -- --binding work` | 查看指定绑定的中转、登录和待处理状态。 |
-| `npm run requeue -- --list` | 查看死信；把 `--list` 换成消息 ID 可交给桥重投。 |
-| `npm run prune-media -- --days 7 --max-mb 500` | 按时间和容量清理本地解密媒体。 |
-| `npm run mcp` | 启动 stdio MCP 适配器。 |
-| `npm test` | 运行离线自动化测试，无需微信登录或 API 密钥。 |
+| `npm run preflight` | Check the Node version, core files, and local environment. |
+| `npm run health -- --binding work` | Check relay, login, and pending work for a specific binding. |
+| `npm run requeue -- --list` | Inspect dead letters. Replace `--list` with a message ID to queue it for redelivery. |
+| `npm run prune-media -- --days 7 --max-mb 500` | Prune local decrypted media by age and total size. |
+| `npm run mcp` | Start the stdio MCP adapter. |
+| `npm test` | Run the offline automated tests without a WeChat login or API key. |
 
-首次接入真实账号前，按[真机清单](docs/real-device-checklist.md)逐项检查。更多接入细节见 [AGENTS.md](AGENTS.md)、[Muse 唤醒及探针](docs/muse-wake.md)和[改动记录](CHANGELOG.md)。
+Before binding a live account, follow the [real-device checklist](docs/real-device-checklist.md). See [AGENTS.md](AGENTS.md), the [Muse hook and probe guide](docs/muse-wake.md), and the [changelog](CHANGELOG.md) for setup and implementation details.
 
-## 参考与致谢
+## References and acknowledgments
 
-协议行为与工程思路参考腾讯 iLink / ClawBot（`@tencent-weixin/openclaw-weixin`）、[wechat-ilink-muse-bridge](https://github.com/gfydfhcf/wechat-ilink-muse-bridge) 和 [wx-bot](https://github.com/lawrencewzen/wx-bot)。
+Protocol details and operational ideas draw on Tencent iLink / ClawBot (`@tencent-weixin/openclaw-weixin`), [wechat-ilink-muse-bridge](https://github.com/gfydfhcf/wechat-ilink-muse-bridge), and [wx-bot](https://github.com/lawrencewzen/wx-bot).
 
-## 许可证
+## License
 
-[MIT](LICENSE)。
+[MIT](LICENSE).
