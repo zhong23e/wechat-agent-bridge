@@ -1386,7 +1386,9 @@ test('real bridge CLI records the submission boundary and survives a crash witho
     await state.waitFor(() => state.pushed.length === 1);
     state.incoming.push(message(921, '/cancel ' + id));
     await state.waitFor(() => state.sent.some(x => /已开始向微信提交.*不能撤回/.test(x.text)));
-    await state.stopBridge();
+    // An actual crash must interrupt the in-flight submit while the mock still holds its reply.
+    // SIGTERM drains pending delivery, so waiting for that shutdown here deadlocks with the gate.
+    await state.stopBridge('SIGKILL');
     unhold();
     state.startBridge();
     state.incoming.push(message(922, '/status ' + id));
