@@ -1,8 +1,9 @@
+import { webcrypto } from 'node:crypto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, statSync } from 'node:fs';
+import { writeFileSync, rmSync, realpathSync, existsSync, mkdtempSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createRelay } from '../src/relay-core.mjs';
 import { PendingSendersStore, ProcessedStore, SessionAlertTracker, processBatch } from '../scripts/bridge.mjs';
 import {
@@ -49,6 +50,7 @@ const confirmedRoute = {
 function makeRelay(routes, calls = [], storeOverrides = {}) {
   const store = memoryStore(storeOverrides);
   const relay = createRelay({
+    cryptoImpl: webcrypto,
     store,
     relayToken: TOKEN,
     now: () => 1700000000000,
@@ -113,6 +115,24 @@ test('redline: relay supports file & video send, enforces message_id, and forbid
   }));
   assert.equal(tooMany.status, 400);
   assert.equal((await tooMany.json()).error, 'too_many_attachments');
+});
+
+test('relay sends no blank text, omits a blank media caption and preserves valid visible text',async()=>{
+  const calls=[];const {relay}=makeRelay({...confirmedRoute,sendmessage:{ret:0,message_id:778}},calls);
+  await relay.handle(req('/login/status?qrcode=QR1'));
+  const send=body=>relay.handle(req('/send',{method:'POST',body:{to_user_id:'owner-1',context_token:'fixture-context',...body}}));
+  const blank=await send({text:' \n\t '});
+  assert.equal(blank.status,400);
+  assert.equal((await blank.json()).error,'nothing_to_send');
+  const submitted=()=>calls.filter(c=>c.url.includes('sendmessage'));
+  assert.equal(submitted().length,0);
+  const caption=await send({text:' \t',file_item:{file_name:'synthetic-fixture.bin',media:{encrypt_query_param:'fixture-media'}}});
+  assert.equal(caption.status,200);
+  assert.deepEqual(submitted()[0].body.msg.item_list.map(x=>x.type),[4]);
+  const shown='  visible synthetic text  ';
+  assert.equal((await send({text:shown})).status,200);
+  assert.equal(submitted()[1].body.msg.item_list[0].text_item.text,shown);
+  assert.equal(submitted().length,2);
 });
 
 test('redline: poll does NOT advance get_updates_buf cursor if inbox persistence fails', async () => {
@@ -205,6 +225,19 @@ test('security & whitelist: ensureRelayToken 0600, writeBridgeEnv strips secrets
   assert.equal(new PendingSendersStore(pendingFile).list().length, 0);
 });
 
+test('explicit local approval remains applied when the optional audit cannot be verified',t=>{
+  const parent=realpathSync(tmpdir());const dir=mkdtempSync(join(parent,'wechat-pending-approval-test-'));
+  t.after(()=>{assert.equal(dirname(realpathSync(dir)),parent);rmSync(dir,{recursive:true,force:true,maxRetries:10,retryDelay:30});});
+  const envFile=join(dir,'bridge.env'),pendingFile=join(dir,'.pending-senders.json');
+  writeBridgeEnv(envFile,{ADAPTER:'file',ALLOWED_USER_IDS:'offline-owner'});
+  const invalid='{\"offline-audit\":';writeFileSync(pendingFile,invalid);
+  const result=approvePendingSender({envFile,pendingFile,userId:'offline-explicit-approval',ownerUserId:'offline-owner'});
+  assert.deepEqual(new Set(result.allowed),new Set(['offline-owner','offline-explicit-approval']));
+  assert.equal(result.pending_cleanup_unavailable,true);
+  assert.equal(parseEnvFile(envFile).ALLOWED_USER_IDS,'offline-owner,offline-explicit-approval');
+  assert.equal(readFileSync(pendingFile,'utf8'),invalid);
+});
+
 test('setup helpers: preflight, QR status polling, and owner first-message binding', async () => {
   const pre = runPreflight();
   assert.equal(pre.ok, true);
@@ -248,4 +281,20 @@ test('setup helpers: preflight, QR status polling, and owner first-message bindi
   assert.equal(bound.ok, true);
   assert.equal(bound.owner_user_id, 'owner-1');
   assert.equal(bound.has_context_token, true);
+});
+
+test('a corrupt session alert marker does not suppress a new manual login notice',t=>{
+  const parent=realpathSync(tmpdir());
+  const dir=mkdtempSync(join(parent,'offline-session-alert-corrupt-'));
+  t.after(()=>{
+    assert.equal(dirname(realpathSync(dir)),parent);
+    rmSync(dir,{recursive:true,force:true,maxRetries:10,retryDelay:30});
+  });
+  const file=join(dir,'.session-alert.json');
+  writeFileSync(file,'fixture-private broken marker');
+  const seen=[];
+  const tracker=new SessionAlertTracker(file,()=>1700000000000);
+  assert.equal(tracker.onExpired(event=>seen.push(event)),true);
+  assert.equal(seen.length,1);
+  assert.equal(new SessionAlertTracker(file).onExpired(()=>assert.fail('known marker should not repeat')),false);
 });

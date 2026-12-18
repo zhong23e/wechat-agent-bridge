@@ -1,3 +1,4 @@
+import { webcrypto } from 'node:crypto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
@@ -63,6 +64,7 @@ test('v1.3: /typing/start caches typing_ticket for 9m and /typing/stop sends sta
   const calls = [];
   const store = memoryStore();
   const relay = createRelay({
+    cryptoImpl: webcrypto,
     store,
     relayToken: TOKEN,
     now: () => nowVal,
@@ -249,7 +251,10 @@ test('v1.3: MCP Server handles initialize, tools/list, send/push, and rejects vo
   assert.equal(init.result.serverInfo.name, 'wechat-agent-bridge-mcp');
 
   const list = await handler({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-  assert.equal(list.result.tools.length, 6);
+  assert.deepEqual(list.result.tools.map(tool => tool.name).sort(), [
+    'wechat_ack_inbox', 'wechat_download_attachment', 'wechat_health', 'wechat_inbox_status', 'wechat_list_pending_senders', 'wechat_preview_media', 'wechat_push_text',
+    'wechat_read_inbox', 'wechat_read_retained_inbox', 'wechat_reply_retained_text', 'wechat_retained_reply_status', 'wechat_send_media', 'wechat_send_text',
+  ]);
 
   const send = await handler({
     jsonrpc: '2.0', id: 3, method: 'tools/call',

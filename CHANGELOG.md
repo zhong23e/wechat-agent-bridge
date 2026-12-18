@@ -1,10 +1,12 @@
 # Changelog / 改动清单
 
-## Unreleased / 未发布
+## v2.1 (package 2.1.0) / 一次性提醒与可靠回传
 
-- File-mode tasks now show evidence-based progress and let the owner stop automatic delivery from the original private chat with /cancel. The bridge never reports that an external agent stopped unless it received a matching acknowledgment, and never retries a send with an unknown outcome.
-- 文件模式新增原私聊状态和取消；仅后端确认停止才显示已取消，未获发送确认的回件不自动重发。通过本地离线桥接测试和预检；本轮改动未做真实微信验收。欢迎通过 [GitHub Issues](https://github.com/zhong23e/wechat-agent-bridge/issues) 反馈，请勿上传会话文件或凭据。
-- Verified with local offline tests and preflight; no live WeChat validation for this change. Please report results via [GitHub Issues](https://github.com/zhong23e/wechat-agent-bridge/issues) without sharing sessions or credentials.
+- Brand-neutral reminders: save the composed message at registration, confirm the owner’s request through the ordinary reply, then send once to the verified owner chat without waking a model. Pending reminders can be queried or canceled. Unknown delivery is not retried.
+- Quiet File Agent intake: keep typing, the local task journal, explicit status/cancel commands and the final response; remove automatic acceptance text.
+- Reliability and usability work: login-scoped sends, independently confirmed attachment parts, retained receipts, explicit progress and cancellation, read-only diagnostics and a machine-readable offline scenario catalog and results.
+- 通用助手可先定稿、登记后正常回复确认、到点向已验证的原私聊发送；接单不刷屏，保留输入提示、任务查询和最终回件。分别确认附件提交，未知不补发，增加离线验收和诊断。
+- Verified: 530 offline tests and preflight. These v2.1 changes were not tested on a real WeChat device or against a real model. ChatGPT Dot cloud live WeChat sign-in remains unsupported. Historical v2.0 device observations do not validate this release.
 
 ## v2.0 (package 2.0.0) / 文件回传
 
@@ -12,7 +14,7 @@
 - 附件只发回接单时的原私聊。上游返回消息 ID 才记确认；提交后结果不明时保留产物，不自动重发。上游确认不是已读。
 - 真机观察到一次新任务自动回传一份 20 字节文本附件；本次未核对内容、状态命令或慢任务。历史版本的离线与真机说明仅适用于相应版本。
 
-See the [English README](README.md#whats-new-in-v20) and [中文 README](README.zh.md#v20-新变化) for upgrade instructions and verification scope.
+See the [English README](https://github.com/zhong23e/wechat-agent-bridge/blob/v2.0/README.md#whats-new-in-v20) and [中文 README](https://github.com/zhong23e/wechat-agent-bridge/blob/v2.0/README.zh.md#v20-新变化) for upgrade instructions and verification scope.
 
 ---
 

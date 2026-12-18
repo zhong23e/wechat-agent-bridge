@@ -1,10 +1,10 @@
 # 真机验收清单 / Real-device checklist
 
-适用于当前发布版。CI 和离线测试不能证明微信真机收发。v2.0 发布验收观察到 Muse 一次文字往返，以及另一个任务自动回传一份 20 字节 TXT；**该次未核对 TXT 正文、`/status` 或慢任务**。验收新部署时请单独记录以下结果，不要把未试项目标成通过。
+适用于 v2.1；当前只通过离线验收，不能沿用旧版真机结论。CI 和离线测试不能证明微信真机收发。v2.0 发布验收观察到 Muse 一次文字往返，以及另一个任务自动回传一份 20 字节 TXT；**该次未核对 TXT 正文、`/status` 或慢任务**。验收新部署时请单独记录以下结果，不要把未试项目标成通过。
 
 ## 首条回复（安装必做）
 
-- [ ] 从 [v2.0 发布页](https://github.com/zhong23e/wechat-agent-bridge/releases/tag/v2.0)下载的干净目录开始。检查 Node 版本，运行 `npm run preflight`，预检为 `"ok": true`。`npm test` 可不扫码、不用 API 密钥独立运行。
+- [ ] 从 [v2.1 发布页](https://github.com/zhong23e/wechat-agent-bridge/releases/tag/v2.1)下载的干净目录开始。检查 Node 版本，运行 `npm run preflight`，预检为 `"ok": true`。`npm test` 可不扫码、不用 API 密钥独立运行。
 - [ ] 在项目根目录运行 `npm run setup`。由主人本人扫码并在手机确认，按提示发第一条绑定消息。保留默认仅主人；同一绑定只运行一个收件端。
 - [ ] 接好实际使用的 Agent。`npm run health` 报告 `relay_up: true` / `logged_in: true` 后，由主人发「请回复 bridge-ok」。收到同一窗口中该 Agent 的 `bridge-ok` 才算首条回复通过。
 

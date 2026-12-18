@@ -1,17 +1,39 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
+import { createHmac, webcrypto } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRelay } from '../src/relay-core.mjs';
-import { createWebhookAdapter, signBody } from '../adapters/webhook.mjs';
-import { createFileInboxAdapter } from '../adapters/file-inbox.mjs';
+import { createWebhookAdapter, MAX_WEBHOOK_JSON_BYTES, normalizeWebhookReply, signBody } from '../adapters/webhook.mjs';
+import { createFileInboxAdapter, normalizeReply } from '../adapters/file-inbox.mjs';
 import { mergeMessages, parseAllowlist, isAllowed, processBatch, ProcessedStore } from '../scripts/bridge.mjs';
 
 const msg = (id, from, text, t, ctx = `ctx${id}`) => ({
   message_id: id, from_user_id: from, to_user_id: 'bot', context_token: ctx,
   create_time_ms: t, text, item_list: [{ type: 1, text_item: { text } }],
+});
+
+test('Webhook accepts only one strict, bounded file bundle declaration',()=>{
+  assert.deepEqual(normalizeWebhookReply({file_paths:['one.txt','two.txt']})?.file_paths,['one.txt','two.txt']);
+  for(const file_paths of [[],['same.txt','same.txt'],[''],[false],['a','b','c','d','e'],'not-an-array'])
+    assert.equal(normalizeWebhookReply({text:'not an alternate result',file_paths}),null);
+  assert.equal(normalizeWebhookReply({file_paths:['one.txt'],file_path:'separate.txt'}),null);
+});
+
+test('File Agent reply requires visible string text or an independent media payload',()=>{
+  assert.equal(normalizeReply({text:' \t\n'}),null);
+  assert.equal(normalizeReply({text:42}),null);
+  assert.equal(normalizeReply({text:{nested:'not text'}}),null);
+  assert.equal(normalizeReply({text:'  preserve text  '}).text,'  preserve text  ');
+  assert.deepEqual(normalizeReply({text:' \n',file_path:'fixture.txt'}),{text:undefined,image:undefined,file_path:'fixture.txt'});
+  assert.equal(normalizeReply({text:42,image_path:'fixture.png'}).text,undefined);
+});
+
+test('Webhook JSON reply requires nonblank string text unless supported media remains',()=>{
+  for(const text of [42,true,{message:'not display text'},' \r\n'])assert.equal(normalizeWebhookReply({text}),null);
+  assert.deepEqual(normalizeWebhookReply({text:'  preserve text  '}),{text:'  preserve text  ',image:undefined});
+  assert.deepEqual(normalizeWebhookReply({text:42,file_path:'fixture.txt'}),{text:undefined,image:undefined,file_path:'fixture.txt'});
 });
 
 test('webhook: HMAC signature header and {text} reply', async () => {
@@ -32,7 +54,7 @@ test('webhook: HMAC signature header and {text} reply', async () => {
   assert.equal(JSON.parse(seen.body).text, 'ping');
 });
 
-test('webhook: retries 5xx with backoff, gives up after maxAttempts', async () => {
+test('webhook: retries explicitly not-accepted 5xx with bounded backoff', async () => {
   let calls = 0;
   const delays = [];
   const adapter = createWebhookAdapter({
@@ -40,7 +62,7 @@ test('webhook: retries 5xx with backoff, gives up after maxAttempts', async () =
     maxAttempts: 3,
     baseDelayMs: 10,
     sleep: async (ms) => { delays.push(ms); },
-    fetchImpl: async () => { calls++; return { status: 503, json: async () => ({}) }; },
+    fetchImpl: async () => { calls++; return new Response('{}',{status:503,headers:{'x-relay-agent-outcome':'not_accepted'}}); },
   });
   await assert.rejects(() => adapter.onMessage(msg(1, 'u1', 'x', 0)));
   assert.equal(calls, 3);
@@ -132,6 +154,7 @@ const req = (path, body) => new Request(`http://relay.test${path}`, {
 function makeRelay(routes, calls = []) {
   const store = memoryStore();
   const relay = createRelay({
+    cryptoImpl: webcrypto,
     store, relayToken: TOKEN, now: () => 1700000000000,
     fetchImpl: async (url, opts = {}) => {
       const body = opts.body ? JSON.parse(opts.body) : null;
@@ -193,4 +216,65 @@ test('push still requires message_id (no fake success)', async () => {
   const res = await relay.handle(req('/push', { text: 'x' }));
   assert.equal(res.status, 502);
   assert.equal((await res.json()).error, 'send_not_confirmed');
+});
+
+
+test('Webhook 429 still retries with the existing backoff before a success', async () => {
+  let calls = 0;
+  const waited = [];
+  const adapter = createWebhookAdapter({
+    url: 'http://local-fixture.invalid/hook', baseDelayMs: 7, maxAttempts: 2,
+    sleep: ms => { waited.push(ms); },
+    fetchImpl: async () => ++calls === 1 ? new Response('{}', {status:429}) : Response.json({text:'fixture works'}),
+  });
+  const result = await adapter.onMessage({ message_id: 701, text: 'offline fixture' });
+  assert.equal(result?.text, 'fixture works');
+  assert.equal(calls, 2);
+  assert.deepEqual(waited, [7]);
+});
+
+test('Webhook accepts exactly the reply-byte budget and decodes a UTF-8 character split by the stream',async()=>{
+  const prefix=Buffer.from('{"text":"');
+  const suffix=Buffer.from('录","padding":"');
+  const tail=Buffer.from('"}');
+  const rest=Buffer.concat([suffix,Buffer.alloc(MAX_WEBHOOK_JSON_BYTES-prefix.length-suffix.length-tail.length,0x61),tail]);
+  const reply=new Response(new ReadableStream({start(controller){
+    controller.enqueue(Buffer.concat([prefix,rest.subarray(0,1)]));
+    controller.enqueue(rest.subarray(1));
+    controller.close();
+  }}));
+  const adapter=createWebhookAdapter({url:'http://offline-webhook.invalid',fetchImpl:async()=>reply});
+  assert.equal((await adapter.onMessage({text:'offline response budget fixture'})).text,'录');
+});
+
+test('Webhook reports a synthetic redirect as uncertain without retrying or following it',async()=>{
+  const opts=[];
+  const adapter=createWebhookAdapter({url:'http://synthetic-hook.invalid',sleep:async()=>{},fetchImpl:async(_url,o)=>{
+    opts.push(o.redirect);
+    return new Response(null,{status:307});
+  }});
+  await assert.rejects(adapter.onMessage({text:'offline direct hook'}),{message:'webhook_delivery_unknown'});
+  assert.deepEqual(opts,['error']);
+});
+
+test('Webhook does not retry with a Retry-After date that JavaScript silently normalizes',async()=>{
+  let calls=0;
+  const a=createWebhookAdapter({url:'https://offline.invalid/hook',maxAttempts:2,baseDelayMs:10,
+    now:()=>Date.parse('Tue, 03 Mar 2026 00:00:00 GMT'),
+    sleep:async()=>assert.fail('invalid HTTP-date must not schedule a retry'),
+    fetchImpl:async()=>{calls++;return new Response('{}',{status:429,headers:{'Retry-After':'Tue, 31 Feb 2026 00:00:04 GMT'}});}});
+  await assert.rejects(a.onMessage({text:'offline'}),/429/);
+  assert.equal(calls,1);
+});
+
+test('Webhook honors a short Retry-After while keeping the default minimum delay',async()=>{
+  for(const [header,minimum,expected] of [['2',10,2000],['0',50,50],['Wed, 21 Oct 2015 07:28:00 GMT',10,1000]]){
+    let calls=0;const sleeps=[];
+    const a=createWebhookAdapter({url:'https://offline.invalid/hook',maxAttempts:2,baseDelayMs:minimum,
+      now:()=>Date.parse('Wed, 21 Oct 2015 07:27:59 GMT'),
+      sleep:async ms=>{sleeps.push(ms);},
+      fetchImpl:async()=>++calls===1?new Response('{}',{status:429,headers:{'Retry-After':header}}):Response.json({text:'fixture ok'})});
+    assert.equal((await a.onMessage({text:'synthetic'})).text,'fixture ok');
+    assert.deepEqual(sleeps,[expected]);
+  }
 });

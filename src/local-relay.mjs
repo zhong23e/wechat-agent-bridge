@@ -7,13 +7,15 @@
 //   - legacy ./local-state/ honored automatically for "default"
 // RELAY_TOKEN comes from the environment or the binding's .relay-token file.
 // It is never logged.
+import { webcrypto } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdirSync, readFileSync, existsSync, unlinkSync } from 'node:fs';
+import { mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createRelay } from './relay-core.mjs';
-import { resolveBindingPaths } from './bindings.mjs';
-import { readNonSecretEnvFile, safeChmod, writeFileAtomic } from './fs-utils.mjs';
+import { localRelayBuildFingerprint } from './relay-build.mjs';
+import { relayTokenCandidates, resolveBindingPaths } from './bindings.mjs';
+import { installedPackageVersion, readLocalCredentialFile, readNonSecretEnvFile, safeChmod, writeFileAtomic } from './fs-utils.mjs';
 
 const BINDING = process.env.BINDING || 'default';
 const PROJECT_DIR = process.env.MUSE_WECHAT_RELAY_DIR
@@ -21,23 +23,26 @@ const PROJECT_DIR = process.env.MUSE_WECHAT_RELAY_DIR
 const bindingPaths = resolveBindingPaths({ repoDir: process.cwd(), binding: BINDING });
 const bindingCfg = readNonSecretEnvFile(bindingPaths.envFile);
 const STATE_DIR = process.env.RELAY_STATE_DIR || bindingPaths.stateDir;
-const PORT = Number(process.env.PORT || bindingCfg.PORT || bindingPaths.defaultPort);
+const configuredPort = process.env.PORT || bindingCfg.PORT || String(bindingPaths.defaultPort);
+const PORT = Number(configuredPort);
+if (!/^\d{1,5}$/.test(configuredPort) || !Number.isInteger(PORT) || PORT < 0 || PORT > 65535) {
+  console.error('Invalid local relay PORT: use a decimal number between 0 and 65535.');
+  process.exit(1);
+}
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB guard (media uploads go directly to CDN)
 
 function loadToken() {
   if (process.env.RELAY_TOKEN) return process.env.RELAY_TOKEN.trim();
-  const candidates = [
-    bindingPaths.tokenFile,
-    join(process.cwd(), '.relay-token'),
-    join(PROJECT_DIR, '.relay-token'),
-  ];
-  for (const file of candidates) {
-    if (existsSync(file)) return readFileSync(file, 'utf8').trim();
-  }
-  return '';
+  const candidates = relayTokenCandidates(bindingPaths, process.cwd(), PROJECT_DIR);
+  return readLocalCredentialFile(candidates);
 }
 
-const relayToken = loadToken();
+let relayToken;
+try { relayToken = loadToken(); }
+catch {
+  console.error('Local relay credential file could not be read safely.');
+  process.exit(1);
+}
 if (!relayToken) {
   console.error(`RELAY_TOKEN not set and no .relay-token file found for binding=${bindingPaths.name}; refusing to start`);
   process.exit(1);
@@ -61,7 +66,8 @@ const store = {
   },
 };
 
-const relay = createRelay({ store, relayToken });
+const relay = createRelay({ store, relayToken, cryptoImpl: webcrypto,
+  buildFingerprint: localRelayBuildFingerprint(), runtimeVersion: installedPackageVersion() });
 
 const server = createServer(async (req, res) => {
   try {
@@ -94,8 +100,15 @@ const server = createServer(async (req, res) => {
   }
 });
 
+server.once('error', error => {
+  console.error(error.code === 'EADDRINUSE'
+    ? 'Local relay port is already in use. Check the existing relay or choose a different port.'
+    : 'Local relay could not listen on its configured loopback port.');
+  process.exitCode = 1;
+});
+
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`local relay [binding=${bindingPaths.name}] listening on http://127.0.0.1:${PORT} (state: ${STATE_DIR})`);
+  console.log(`local relay [binding=${bindingPaths.name}] listening on http://127.0.0.1:${server.address().port} (state: ${STATE_DIR})`);
 });
 
 for (const sig of ['SIGTERM', 'SIGINT']) {

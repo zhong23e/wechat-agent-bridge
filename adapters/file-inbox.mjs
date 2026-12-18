@@ -4,26 +4,47 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeFileAtomic } from '../src/fs-utils.mjs';
+import { MAX_MEDIA_ATTACHMENTS } from '../src/relay-core.mjs';
 
 export const safeId = (msg) => String(msg.message_id ?? 'noid') + '-' + String(msg.from_user_id || 'unknown').replace(/[^A-Za-z0-9_.-]/g, '_');
+const fileScopeDigest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+export const fileConversationOf = (message, binding) =>
+  fileScopeDigest(binding) && message?.file_push_scope?.binding === binding && fileScopeDigest(message.file_push_scope.conversation)
+    ? message.file_push_scope.conversation : '';
+export const savedFileConversationMatches = (record, message) =>
+  record.conversation === undefined || record.conversation === ''
+    || record.conversation === fileConversationOf(message, record.fileBinding);
 const isSafeLateId = (id) => typeof id === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,179}$/.test(id);
 const LATE_GRACE_MS = 15 * 60 * 1000;
 const MAX_LATE_JOBS = 256;
 const MAX_LATE_JSON_BYTES = 2 * 1024 * 1024;
 export const fileReplyTimedOut = Symbol('fileReplyTimedOut');
 
+export function replyFilePaths(reply) {
+  return Array.isArray(reply?.file_paths) ? reply.file_paths : reply?.file_path ? [reply.file_path] : [];
+}
+
+export function validReplyFilePathList(reply) {
+  return reply.file_paths === undefined || (reply.file_path == null && Array.isArray(reply.file_paths)
+    && reply.file_paths.length > 0 && reply.file_paths.length <= MAX_MEDIA_ATTACHMENTS
+    && reply.file_paths.every(path => typeof path === 'string' && path.trim())
+    && new Set(reply.file_paths).size === reply.file_paths.length);
+}
+
 export function normalizeReply(reply) {
   if (!reply || typeof reply !== 'object') return null;
+  if (!validReplyFilePathList(reply)) return null;
+  const text = typeof reply.text === 'string' && reply.text.trim() ? reply.text : undefined;
   const hasPayload = Boolean(
-    reply.text || reply.image || reply.image_item || reply.image_path
-    || reply.file || reply.file_item || reply.file_path
+    text || reply.image || reply.image_item || reply.image_path
+    || reply.file || reply.file_item || replyFilePaths(reply).length
     || reply.video || reply.video_item || reply.video_path
     || (Array.isArray(reply.items) && reply.items.length)
     || reply.voice || reply.voice_item || reply.voice_path,
   );
   if (!hasPayload) return null;
-  const out = { text: reply.text, image: reply.image };
-  for (const key of ['image_item', 'image_path', 'file', 'file_item', 'file_path', 'file_name', 'video', 'video_item', 'video_path', 'play_length', 'items', 'voice', 'voice_item', 'voice_path']) {
+  const out = { text, image: reply.image };
+  for (const key of ['image_item', 'image_path', 'file', 'file_item', 'file_path', 'file_paths', 'file_name', 'video', 'video_item', 'video_path', 'play_length', 'items', 'voice', 'voice_item', 'voice_path']) {
     if (reply[key] !== undefined) out[key] = reply[key];
   }
   return out;

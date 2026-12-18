@@ -13,21 +13,37 @@
 // Iron rules implemented here (see docs/):
 //   - bot_token never appears in any response or log.
 //   - /send and /push only count as sent when the upstream reply carries
-//     message_id; ret:0 alone is a silent drop -> 502 send_not_confirmed.
+//     a valid message_id; ret:0 alone is not a delivery confirmation.
 //   - The getupdates cursor advances only after messages are persisted.
 //   - errcode/ret -14 means the session is dead: clear it, report
 //     session_expired, never auto-issue a new QR code.
 //   - Voice sending is strictly forbidden (400 voice_not_supported).
 
+import { discardHttpRedirect, isOutboundMessageId, isSuccessfulHttpStatus, readUploadTicket } from './delivery-receipt.mjs';
+
+import { readBoundedHttpJson } from './http-body.mjs';
+
 export const VERSION = '1.5.0';
+const MAX_ILINK_JSON_BYTES = 8 * 1024 * 1024;
 const UPSTREAM = 'https://ilinkai.weixin.qq.com';
 const BASE_INFO = {
   channel_version: '3.0.1/wechat-agent-bridge-1.5.0',
   bot_agent: 'WeChatAgentBridge/1.5.0',
 };
 const INBOX_LIMIT = 200;
+const INBOX_RECEIPT = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const SEEN_LIMIT = 1000;
+const inboundKey = m => m.message_id == null ? null : String(m.message_id)+':'+m.from_user_id;
+function withInboxEvidence(seen, messages) {
+  const keys = new Set(seen);
+  for (const message of messages) {
+    const key = inboundKey(message);
+    if (key !== null) keys.add(key);
+  }
+  return keys;
+}
 export const MAX_MEDIA_ATTACHMENTS = 4;
+export const MAX_RETAINED_REPLY_BYTES = 2048;
 const TYPING_TICKET_TTL_MS = 9 * 60 * 1000; // 9 minutes
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 const DEFAULT_POLL_TIMEOUT_MS = 45_000;
@@ -67,24 +83,14 @@ function timingSafeEqual(a, b) {
   return diff === 0;
 }
 
-function randomUin() {
-  let val;
-  if (globalThis.crypto?.getRandomValues) {
-    const buf = new Uint32Array(1);
-    globalThis.crypto.getRandomValues(buf);
-    val = buf[0];
-  } else {
-    val = Math.floor(Math.random() * 0x100000000) >>> 0;
-  }
+function randomUin(cryptoImpl) {
+  const buf = cryptoImpl.getRandomValues(new Uint32Array(1));
   // Spec: base64 of the decimal string of a random uint32.
-  return btoa(String(val));
+  return btoa(String(buf[0]));
 }
 
-function clientId(now) {
-  const rand = typeof globalThis.crypto?.randomUUID === 'function'
-    ? globalThis.crypto.randomUUID()
-    : `${now()}-${Math.floor(Math.random() * 1e9)}`;
-  return `bridge-${rand}`;
+function clientId(cryptoImpl) {
+  return `bridge-${cryptoImpl.randomUUID()}`;
 }
 
 function isAllowedWeixinHost(host) {
@@ -99,22 +105,27 @@ function isAllowedWeixinHost(host) {
   }
 }
 
+function officialUpstreamOrigin(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return '';
+  const trimmed = raw.trim();
+  try {
+    const u = new URL(trimmed.includes('://') ? trimmed : 'https://' + trimmed);
+    if (u.protocol === 'https:' && !u.username && !u.password && isAllowedWeixinHost(u.host)) return u.origin;
+  } catch { /* ignore malformed stored or upstream URLs */ }
+  return '';
+}
+
 // Only ever talk to Tencent's iLink hosts, even if a stored session
 // claims a different baseurl. Also normalizes bare *.weixin.qq.com hostnames.
 function upstreamBase(session, baseUrlOverride = '') {
-  const candidates = [baseUrlOverride, session?.baseurl];
-  for (const raw of candidates) {
-    if (typeof raw !== 'string' || !raw.trim()) continue;
-    const trimmed = raw.trim();
-    const withScheme = trimmed.includes('://') ? trimmed : `https://${trimmed}`;
-    try {
-      const u = new URL(withScheme);
-      if (u.protocol === 'https:' && (u.hostname === 'weixin.qq.com' || u.hostname.endsWith('.weixin.qq.com'))) {
-        return u.origin;
-      }
-    } catch { /* fall through */ }
-  }
-  return UPSTREAM;
+  return officialUpstreamOrigin(baseUrlOverride) || officialUpstreamOrigin(session?.baseurl) || UPSTREAM;
+}
+
+const qrStates = new Set(['wait', 'scaned', 'scanned', 'confirmed', 'expired', 'canceled', 'cancelled',
+  'need_verifycode', 'confirmed_but_need_verifycode', 'verify_code_blocked', 'scaned_but_redirect', 'binded_redirect']);
+
+function boundedOpaque(value, max) {
+  return typeof value === 'string' && value.length > 0 && value.length <= max && !/[\x00-\x20\x7f-\x9f]/.test(value);
 }
 
 function summarizeMedia(itemList) {
@@ -148,16 +159,51 @@ function summarizeMedia(itemList) {
   return out;
 }
 
+const inboxMediaKinds = new Map([[2, 'image'], [3, 'voice'], [4, 'file'], [5, 'video']]);
+
+// A consumer can process text and request one selected attachment without receiving transport grants.
+export function redactInboxMessage(message) {
+  const result = {};
+  const id = message.message_id;
+  if (Number.isSafeInteger(id) || (typeof id === 'string' && /^[A-Za-z0-9_.:@-]{1,128}$/.test(id))) result.message_id = id;
+  if (Number.isSafeInteger(message.create_time_ms) && message.create_time_ms > 0) result.create_time_ms = message.create_time_ms;
+  if (typeof message.text === 'string') result.text = message.text;
+  if (typeof message.voice_text === 'string') result.voice_text = message.voice_text;
+  const source = Array.isArray(message.item_list) ? message.item_list.slice(0, 256).flatMap((item, index) =>
+    summarizeMedia([item]).map(part => ({ ...part, index }))) : Array.isArray(message.media) ? message.media.slice(0, 256) : [];
+  const indexes = new Set();
+  result.media = source.flatMap(part => {
+    const index = part?.index;
+    const type = part?.type;
+    const kind = inboxMediaKinds.get(type);
+    if (!kind || !Number.isInteger(index) || index < 0 || index > 255 || indexes.has(index)) return [];
+    indexes.add(index);
+    const item = { index, type, kind };
+    if (kind === 'file' && typeof part.file_name === 'string') {
+      item.file_name = part.file_name.split(/[\\/]/).at(-1).replace(/[\x00-\x1f\x7f-\x9f]/g, '').slice(0, 256);
+    }
+    if (Number.isSafeInteger(part.size) && part.size >= 0) item.size = part.size;
+    return [item];
+  });
+  return result;
+}
+
 export function createRelay({
   store,
   relayToken,
   fetchImpl = fetch,
+  cryptoImpl = globalThis.crypto,
   now = Date.now,
   rpcTimeoutMs = DEFAULT_RPC_TIMEOUT_MS,
   pollTimeoutMs = DEFAULT_POLL_TIMEOUT_MS,
+  buildFingerprint = '',
+  runtimeVersion = VERSION,
 } = {}) {
   if (!store) throw new Error('createRelay: store is required');
   if (!relayToken) throw new Error('createRelay: relayToken is required');
+  if (!cryptoImpl?.subtle || typeof cryptoImpl.getRandomValues !== 'function' || typeof cryptoImpl.randomUUID !== 'function') {
+    throw new Error('createRelay: Web Crypto is unavailable');
+  }
 
   // Serialize state-mutating operations (poll commit, inbox ack, logout, session
   // expiry) so concurrent calls cannot interleave and silently drop messages.
@@ -185,19 +231,71 @@ export function createRelay({
     try { return JSON.parse(raw); } catch { return fallback; }
   }
   const writeJson = (key, value) => store.put(key, JSON.stringify(value));
+  async function readInboxRecords() {
+    try {
+      const raw = await store.get(KEYS.inbox);
+      if (raw == null) return [];
+      const records = typeof raw === 'string' ? JSON.parse(raw) : null;
+      if (Array.isArray(records) && records.length <= INBOX_LIMIT
+          && records.every(message => message && typeof message === 'object' && !Array.isArray(message))) return records;
+    } catch { /* unavailable evidence is not an empty queue */ }
+    return null;
+  }
+  async function readSeenInboxKeys() {
+    try {
+      const raw = await store.get(KEYS.seen);
+      if (raw == null) return [];
+      const keys = typeof raw === 'string' ? JSON.parse(raw) : null;
+      if (Array.isArray(keys) && keys.length <= SEEN_LIMIT
+          && keys.every(key => typeof key === 'string' && key.length > 0)) return keys;
+    } catch { /* without trustworthy history no inbox item may be dropped */ }
+    return null;
+  }
+  async function persistSeen(prior, keys) {
+    const next = [...keys].slice(-SEEN_LIMIT);
+    if (next.length !== prior.length || next.some((key, index) => key !== prior[index])) await writeJson(KEYS.seen, next);
+  }
+  async function rememberBeforeRemoving(messages) {
+    if (!messages.some(m => m.message_id != null)) return true;
+    const prior = await readSeenInboxKeys();
+    if (!prior) return false;
+    // After a crash the inbox may be the sole durable trace of these IDs.
+    // Commit the index before discarding that trace, even on legacy ACK.
+    await persistSeen(prior, withInboxEvidence(prior, messages));
+    return true;
+  }
   const getSession = () => readJson(KEYS.session, null);
   const scopeId = /^[a-f0-9]{64}$/;
   // Authenticate an opaque identity for this exact login; no credential or raw chat ID leaves the relay.
-  const scopeKey = globalThis.crypto.subtle.importKey(
+  const scopeKey = cryptoImpl.subtle.importKey(
     'raw', new TextEncoder().encode(relayToken), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
   );
   async function scopeSign(...parts) {
-    const signed = await globalThis.crypto.subtle.sign('HMAC', await scopeKey, new TextEncoder().encode(JSON.stringify(parts)));
+    const signed = await cryptoImpl.subtle.sign('HMAC', await scopeKey, new TextEncoder().encode(JSON.stringify(parts)));
     return Array.from(new Uint8Array(signed), b => b.toString(16).padStart(2,'0')).join('');
   }
   async function currentFileBinding(session) {
     if (!session?.bot_token || !session.ilink_bot_id || !session.ilink_user_id) return '';
     return scopeSign('file-binding', session.ilink_bot_id, session.ilink_user_id, session.bot_token);
+  }
+  function sameLogin(session, current) {
+    return Boolean(session?.bot_token) && current?.bot_token === session.bot_token
+      && current.ilink_bot_id === session.ilink_bot_id && current.ilink_user_id === session.ilink_user_id;
+  }
+  function samePollLogin(session, current) {
+    return sameLogin(session, current) && upstreamBase(session) === upstreamBase(current)
+      && (session.reset_poll_cursor === true) === (current.reset_poll_cursor === true);
+  }
+  async function sameCurrentLogin(session) {
+    return sameLogin(session, await getSession());
+  }
+  function contextFromLogin(ctx, binding) {
+    return binding && ctx?.loginScope === binding && typeof ctx.token === 'string' && ctx.token ? ctx : null;
+  }
+
+  async function acceptsReplyBinding(session, supplied) {
+    return typeof supplied === 'string' && scopeId.test(supplied) && supplied === await currentFileBinding(session)
+      && await sameCurrentLogin(session);
   }
   async function directFileScope(raw, session, binding) {
     if (!binding || Number(raw?.message_type) === 2 || typeof raw?.from_user_id !== 'string' || !raw.from_user_id
@@ -218,7 +316,7 @@ export function createRelay({
       return { error: fail(409, 'file_context_unverified') };
     }
     // Never make a request with the replacement session after a concurrent rebind.
-    if ((await getSession())?.bot_token !== session.bot_token) return { error: fail(409, 'binding_scope_changed') };
+    if (!(await sameCurrentLogin(session))) return { error: fail(409, 'binding_scope_changed') };
     return { token: entry.token };
   }
 
@@ -232,7 +330,7 @@ export function createRelay({
     const headers = {
       'content-type': 'application/json',
       AuthorizationType: 'ilink_bot_token',
-      'X-WECHAT-UIN': randomUin(),
+      'X-WECHAT-UIN': randomUin(cryptoImpl),
       'iLink-App-Id': 'bot',
       'iLink-App-ClientVersion': '132106',
     };
@@ -242,26 +340,35 @@ export function createRelay({
     }
     const ctrl = timeoutMs > 0 ? new AbortController() : null;
     const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
-    let res;
+    let data;
+    let receivedHeaders = false;
+    let httpStatus;
     try {
-      res = await fetchImpl(`${upstreamBase(session, baseUrlOverride)}${path}`, {
+      const res = await fetchImpl(`${upstreamBase(session, baseUrlOverride)}${path}`, {
         method,
         headers,
+        redirect: 'error',
         body: body === undefined ? undefined : JSON.stringify(body),
         ...(ctrl ? { signal: ctrl.signal } : {}),
       });
-    } catch (e) {
-      if (e?.name === 'AbortError') return { error: 'upstream_timeout', status: 504 };
-      return { error: 'upstream_unreachable', status: 502 };
+      receivedHeaders = true;
+      if (discardHttpRedirect(res)) return { error: 'upstream_redirect_refused', status: 502 };
+      httpStatus = res.status;
+      // Keep the timeout active until the body completes, not just the headers.
+      data = await readBoundedHttpJson(res, MAX_ILINK_JSON_BYTES);
+      if (ctrl?.signal.aborted) return { error: 'upstream_timeout', status: 504 };
+    } catch (error) {
+      if (ctrl?.signal.aborted || error?.name === 'AbortError') return { error: 'upstream_timeout', status: 504 };
+      return receivedHeaders
+        ? { error: 'upstream_bad_response', status: 502 }
+        : { error: 'upstream_unreachable', status: 502 };
     } finally {
       if (timer) clearTimeout(timer);
     }
-    let data = null;
-    try { data = await res.json(); } catch { /* non-JSON upstream reply */ }
     if (data == null || typeof data !== 'object') {
       return { error: 'upstream_bad_response', status: 502 };
     }
-    return { data };
+    return { data, httpStatus };
   }
 
   const isExpired = (d) => d?.ret === -14 || d?.errcode === -14;
@@ -274,13 +381,12 @@ export function createRelay({
   // CAS-protected session expiry: only clears session if the currently stored
   // bot_token still matches the token that triggered -14, preventing a slow
   // in-flight request on an old token from wiping a freshly scanned login.
-  async function expireSession(expectedBotToken = null) {
+  async function expireSession(expectedBotToken = null, expectedPollLogin = null) {
     return withStateLock(async () => {
-      if (expectedBotToken) {
+      if (expectedBotToken || expectedPollLogin) {
         const cur = await getSession();
-        if (cur?.bot_token && cur.bot_token !== expectedBotToken) {
-          return false;
-        }
+        if ((cur?.bot_token && cur.bot_token !== expectedBotToken)
+            || (expectedPollLogin && !samePollLogin(expectedPollLogin, cur))) return false;
       }
       await store.delete(KEYS.session);
       await store.put(KEYS.pollError, 'session_expired');
@@ -303,20 +409,29 @@ export function createRelay({
       bot_tail: botId ? botId.slice(-4) : '',
       poll_error: pollError || null,
       last_ok_at: lastOkAt ? Number(lastOkAt) : null,
-      version: VERSION,
+      version: runtimeVersion,
+      ...(typeof buildFingerprint === 'string' && /^[a-f0-9]{64}$/.test(buildFingerprint) ? { relay_build: buildFingerprint } : {}),
     });
   }
 
   async function loginQr() {
-    const { data, error, status } = await upstream(null, '/ilink/bot/get_bot_qrcode?bot_type=3', {
+    const { data, error, status, httpStatus } = await upstream(null, '/ilink/bot/get_bot_qrcode?bot_type=3', {
       body: { local_token_list: [] },
       auth: false,
     });
     if (error) return fail(status, error);
+    if (!isSuccessfulHttpStatus(httpStatus) || Array.isArray(data)) return fail(502, 'upstream_bad_response');
     const errCode = upstreamErrorCode(data);
+    if (!Number.isSafeInteger(errCode)) return fail(502, 'upstream_bad_response');
     if (errCode !== 0) return fail(502, 'upstream_error', { ret: errCode });
-    const { bot_token: _drop, ...safe } = data;
-    return json(200, { ok: true, ...safe });
+    const validQrText = (value, max) => typeof value === 'string' && value.length <= max && Boolean(value.trim())
+      && !/[\x00-\x1f\x7f-\x9f]/.test(value);
+    const { qrcode, qrcode_img_content: preview } = data;
+    if (!validQrText(qrcode, 4096) || (preview != null && preview !== '' && !validQrText(preview, 65_536))) {
+      return fail(502, 'upstream_bad_response');
+    }
+    // Only the iLink QR response fields may cross into the local operator UI.
+    return json(200, { ok: true, qrcode, ...(preview ? { qrcode_img_content: preview } : {}) });
   }
 
   async function loginStatus(url) {
@@ -329,7 +444,7 @@ export function createRelay({
     const params = new URLSearchParams({ qrcode });
     const verifyCode = url.searchParams.get('verify_code');
     if (verifyCode) params.set('verify_code', verifyCode);
-    const { data, error, status } = await upstream(
+    const { data, error, status, httpStatus } = await upstream(
       null,
       `/ilink/bot/get_qrcode_status?${params}`,
       {
@@ -339,27 +454,38 @@ export function createRelay({
       },
     );
     if (error) return fail(status, error);
+    if (!isSuccessfulHttpStatus(httpStatus) || Array.isArray(data)) return fail(502, 'upstream_bad_response');
     const errCode = upstreamErrorCode(data);
     if (errCode !== 0) return fail(502, 'upstream_error', { ret: errCode });
-    const state = String(data.status ?? '').toLowerCase();
+    const known = typeof data.status === 'string' && data.status.length <= 40 ? data.status.toLowerCase() : '';
+    const state = qrStates.has(known) ? known : 'unknown';
     if (state === 'confirmed') {
-      if (!data.bot_token) return fail(502, 'confirmed_without_token');
-      // Persist immediately: "confirmed" is transient upstream.
-      await writeJson(KEYS.session, {
-        bot_token: data.bot_token,
-        ilink_bot_id: data.ilink_bot_id ?? '',
-        baseurl: data.baseurl ?? (redirectHost ? `https://${redirectHost}` : ''),
-        ilink_user_id: data.ilink_user_id ?? '',
+      const { bot_token: token, ilink_bot_id: botId = '', ilink_user_id: userId = '', baseurl: rawBase = '' } = data;
+      if (token == null || token === '') return fail(502, 'confirmed_without_token');
+      const base = officialUpstreamOrigin(rawBase);
+      const validOptional = value => value == null || value === '' || boundedOpaque(value, 512);
+      if (!boundedOpaque(token, 4096) || !validOptional(botId) || !validOptional(userId)
+          || (rawBase != null && rawBase !== '' && (!boundedOpaque(rawBase, 2048) || !base))) {
+        return fail(502, 'upstream_bad_response');
+      }
+      // Persist immediately: a valid "confirmed" result is transient upstream.
+      await withStateLock(async () => {
+        const next = { bot_token: token, ilink_bot_id: botId ?? '',
+          baseurl: base || officialUpstreamOrigin(redirectHost), ilink_user_id: userId ?? '' };
+        const previous = await getSession();
+        const changed = !sameLogin(previous, next) || upstreamBase(previous) !== upstreamBase(next);
+        // Keep an old cursor private for recovery, but never use it for a different login.
+        if (previous?.reset_poll_cursor === true || (changed && await store.get(KEYS.cursor))) next.reset_poll_cursor = true;
+        await writeJson(KEYS.session, next);
+        await store.delete(KEYS.pollError);
       });
-      await store.delete(KEYS.pollError);
-      const botId = String(data.ilink_bot_id ?? '');
       return json(200, {
         ok: true,
         status: state,
         logged_in: true,
         bot_tail: botId ? botId.slice(-4) : '',
-        ilink_bot_id: data.ilink_bot_id ?? '',
-        ilink_user_id: data.ilink_user_id ?? '',
+        ilink_bot_id: botId ?? '',
+        ilink_user_id: userId ?? '',
       });
     }
     if (state === 'scaned_but_redirect') {
@@ -373,7 +499,7 @@ export function createRelay({
         redirect_host: nextHost,
       });
     }
-    return json(200, { ok: true, status: state || 'unknown', logged_in: false });
+    return json(200, { ok: true, status: state, logged_in: false });
   }
 
   function normalizeMsg(m) {
@@ -409,7 +535,9 @@ export function createRelay({
     return withPollLock(async () => {
       const session = await getSession();
       if (!session?.bot_token) return fail(409, 'not_logged_in');
-      const cursor = (await store.get(KEYS.cursor)) || '';
+      const savedCursor = (await store.get(KEYS.cursor)) || '';
+      const resetting = session.reset_poll_cursor === true;
+      const cursor = resetting ? '' : savedCursor;
       const isPeek = Boolean(body?.peek);
       const requestedTimeout = Number(body?.timeout_ms);
       const effectiveTimeoutMs = isPeek
@@ -418,7 +546,7 @@ export function createRelay({
           ? Math.min(MAX_POLL_TIMEOUT_MS, Math.max(MIN_POLL_TIMEOUT_MS, requestedTimeout))
           : dynamicPollTimeoutMs);
 
-      const { data, error, status } = await upstream(session, '/ilink/bot/getupdates', {
+      const { data, error, status, httpStatus } = await upstream(session, '/ilink/bot/getupdates', {
         body: { get_updates_buf: cursor, base_info: BASE_INFO },
         timeoutMs: effectiveTimeoutMs,
       });
@@ -426,7 +554,8 @@ export function createRelay({
         // Per iLink / openclaw-weixin long-poll convention: a client-side timeout
         // on getupdates with no new messages is an idle poll, not a fatal error.
         if (error === 'upstream_timeout') {
-          const curInbox = await readJson(KEYS.inbox, []);
+          const curInbox = await readInboxRecords();
+          if (!curInbox) return fail(500, 'inbox_state_unavailable');
           return json(200, {
             ok: true,
             received: 0,
@@ -438,13 +567,21 @@ export function createRelay({
         return fail(status, error);
       }
       if (isExpired(data)) {
-        await expireSession(session.bot_token);
-        return fail(401, 'session_expired');
+        const expired = await expireSession(session.bot_token, session);
+        return expired ? fail(401, 'session_expired') : fail(409, 'binding_scope_changed');
       }
+      // Contradictory HTTP failures cannot contribute messages, reply context or cursor evidence.
+      if (!isSuccessfulHttpStatus(httpStatus) || Array.isArray(data)) return fail(502, 'upstream_bad_response');
       const errCode = upstreamErrorCode(data);
+      if (!Number.isSafeInteger(errCode)) return fail(502, 'upstream_bad_response');
       if (errCode !== 0) {
         await store.put(KEYS.pollError, `upstream_ret_${errCode}`);
         return fail(502, 'upstream_error', { ret: errCode });
+      }
+
+      const upstreamMessages = data.msgs ?? [];
+      if (!Array.isArray(upstreamMessages) || upstreamMessages.some(m => !m || typeof m !== 'object' || Array.isArray(m))) {
+        return fail(502, 'upstream_bad_response');
       }
 
       if (Number.isFinite(data.longpolling_timeout_ms) && data.longpolling_timeout_ms > 0) {
@@ -458,7 +595,7 @@ export function createRelay({
       // Filter out bot self-echoes (message_type === 2 or from_user_id === bot id)
       // while still advancing the sync cursor cleanly.
       const botId = session.ilink_bot_id ? String(session.ilink_bot_id) : '';
-      const rawMsgs = (Array.isArray(data.msgs) ? data.msgs : []).map(normalizeMsg);
+      const rawMsgs = upstreamMessages.map(normalizeMsg);
       const msgs = rawMsgs.filter((m) => {
         if (Number(m.message_type) === 2) return false;
         if (botId && m.from_user_id === botId) return false;
@@ -466,23 +603,26 @@ export function createRelay({
       });
 
       const binding = await currentFileBinding(session);
-      for (const [index, raw] of (Array.isArray(data.msgs) ? data.msgs : []).entries()) {
+      for (const [index, raw] of upstreamMessages.entries()) {
+        if (binding) rawMsgs[index]._relay_inbox_login = binding;
         const direct = await directFileScope(raw, session, binding);
         if (direct) rawMsgs[index].file_push_scope = direct;
       }
       return withStateLock(async () => {
-        if ((await getSession())?.bot_token !== session.bot_token) return fail(409, 'binding_scope_changed');
-        const [inbox, seen] = await Promise.all([
-          readJson(KEYS.inbox, []),
-          readJson(KEYS.seen, []),
-        ]);
-        const seenSet = new Set(seen);
+        const currentLogin = await getSession();
+        if (!samePollLogin(session, currentLogin)) return fail(409, 'binding_scope_changed');
+        const [inbox, seen] = await Promise.all([readInboxRecords(), readSeenInboxKeys()]);
+        if (!inbox) return fail(500, 'inbox_state_unavailable');
+        if (!seen) return fail(500, 'inbox_dedupe_unavailable');
+        // A prior poll may have written its inbox but stopped before writing
+        // seen or advancing the cursor; the inbox itself proves reception.
+        const seenSet = withInboxEvidence(seen, inbox);
         const fresh = [];
         for (const m of msgs) {
-          const key = `${m.message_id}:${m.from_user_id}`;
-          if (m.message_id != null && seenSet.has(key)) continue;
+          const key = inboundKey(m);
+          if (key !== null && seenSet.has(key)) continue;
           fresh.push(m);
-          if (m.message_id != null) seenSet.add(key);
+          if (key !== null) seenSet.add(key);
         }
 
         // Backpressure: never drop messages silently. If the inbox cannot
@@ -500,9 +640,10 @@ export function createRelay({
         for (const m of fresh) {
           if (!m.from_user_id || !m.context_token) continue;
           const prior = ctxCache[m.from_user_id];
-          if (prior?.token !== m.context_token || prior?.filePushScope?.binding !== m.file_push_scope?.binding
+          if (prior?.token !== m.context_token || prior?.loginScope !== binding
+              || prior?.filePushScope?.binding !== m.file_push_scope?.binding
               || prior?.filePushScope?.conversation !== m.file_push_scope?.conversation) {
-            ctxCache[m.from_user_id] = { token: m.context_token, at: now(), filePushScope: m.file_push_scope };
+            ctxCache[m.from_user_id] = { token: m.context_token, at: now(), loginScope: binding, filePushScope: m.file_push_scope };
             ctxChanged = true;
           }
         }
@@ -512,16 +653,19 @@ export function createRelay({
         // non-empty cursor with an empty string from an idle long-poll response,
         // nor clobber a cursor updated concurrently).
         if (fresh.length) await writeJson(KEYS.inbox, [...inbox, ...fresh]);
-        const nextSeen = [...seenSet].slice(-SEEN_LIMIT);
-        if (nextSeen.length !== seen.length || fresh.length) await writeJson(KEYS.seen, nextSeen);
+        await persistSeen(seen, seenSet);
         const currentCursor = (await store.get(KEYS.cursor)) || '';
         if (
           typeof data.get_updates_buf === 'string'
           && data.get_updates_buf.length > 0
           && data.get_updates_buf !== cursor
-          && currentCursor === cursor
+          && currentCursor === savedCursor
         ) {
           await store.put(KEYS.cursor, data.get_updates_buf);
+          if (resetting) {
+            const { reset_poll_cursor, ...resumableLogin } = currentLogin;
+            await writeJson(KEYS.session, resumableLogin);
+          }
         }
         await store.delete(KEYS.pollError);
         await store.put(KEYS.lastOkAt, String(now()));
@@ -538,14 +682,249 @@ export function createRelay({
     });
   }
 
-  async function inbox(url) {
+  function inboxPayload({ _relay_inbox_receipt, _relay_inbox_reply, _relay_inbox_login, ...message }) {
+    return message;
+  }
+
+  async function inboxStatus(url) {
+    const extra = [...url.searchParams.entries()];
+    const detail = extra.length === 1 && extra[0][0] === 'capacity_detail' && extra[0][1] === '1';
+    const ownerPrivate = extra.length === 1 && extra[0][0] === 'scope' && extra[0][1] === 'owner-private';
+    if (extra.length && !detail && !ownerPrivate) return fail(400, 'invalid_inbox_status_arguments');
     return withStateLock(async () => {
-      const messages = await readJson(KEYS.inbox, []);
-      if (url.searchParams.get('ack') === '1') {
-        // Capture first, clear second: ack means "I have them now".
+      const messages = await readInboxRecords();
+      if (!messages) return fail(500, 'inbox_status_unavailable');
+      const session = await getSession();
+      const binding = await currentFileBinding(session);
+      if (ownerPrivate && !binding) return fail(409, 'not_logged_in');
+      const visible = !binding ? messages : messages.filter(message => ownerPrivate
+        ? isRetainedOwner(message, session, binding) : inboxLoginMatches(message, binding));
+      return json(200, { ok: true, total_pending: visible.length, capacity: INBOX_LIMIT,
+        ...(ownerPrivate ? { scope: 'owner-private' } : {}),
+        ...(detail ? { storage_used: messages.length, storage_free: INBOX_LIMIT - messages.length } : {}) });
+    });
+  }
+
+  function inboxLoginMatches(message, binding) {
+    const direct = message.file_push_scope?.binding;
+    if (typeof direct === 'string' && scopeId.test(direct) && direct !== binding) return false;
+    // Older rows without verified provenance keep their legacy behavior.
+    return !Object.hasOwn(message, '_relay_inbox_login') || message._relay_inbox_login === binding;
+  }
+
+  function hasAmbiguousInboxReceipts(messages, selected) {
+    const known = new Set();
+    for (const { _relay_inbox_receipt: id } of messages) {
+      if (typeof id !== 'string' || !INBOX_RECEIPT.test(id) || (selected && !selected.has(id))) continue;
+      if (known.has(id)) return true;
+      known.add(id);
+    }
+    return false;
+  }
+
+  async function inbox(url) {
+    const modes = url.searchParams.getAll('mode');
+    const acks = url.searchParams.getAll('ack');
+    if (modes.length > 1 || (modes.length && modes[0] !== 'retained')) return fail(400, 'invalid_inbox_mode');
+    if (acks.length > 1 || (acks.length && acks[0] !== '0' && acks[0] !== '1')) return fail(400, 'invalid_inbox_ack');
+    const retained = modes.length === 1;
+    const scopes = url.searchParams.getAll('scope');
+    if (scopes.length > 1 || (scopes.length && (!retained || !['maintenance', 'owner-private'].includes(scopes[0])))) {
+      return fail(400, 'invalid_inbox_scope');
+    }
+    const maintenance = scopes[0] === 'maintenance';
+    const ownerPrivate = scopes[0] === 'owner-private';
+    const acknowledge = acks[0] === '1';
+    const projection = url.searchParams.getAll('projection');
+    if (projection.length && (!retained || projection.length !== 1 || projection[0] !== 'redacted')) {
+      return fail(400, 'invalid_inbox_projection');
+    }
+    const redacted = projection.length === 1;
+    const limits = url.searchParams.getAll('limit');
+    const limit = limits.length ? Number(limits[0]) : undefined;
+    if (limits.length && (!retained || limits.length !== 1 || !/^[1-9]\d{0,2}$/.test(limits[0]) || limit > INBOX_LIMIT)) {
+      return fail(400, 'invalid_inbox_limit');
+    }
+    if (retained && acknowledge) return fail(400, 'mixed_inbox_modes');
+    // A legacy clear is still supported, but must be requested without another option.
+    if (acknowledge && [...url.searchParams.keys()].some(key => key !== 'ack')) return fail(400, 'invalid_inbox_query');
+    return withStateLock(async () => {
+      let messages = await readInboxRecords();
+      if (!messages) return fail(500, 'inbox_state_unavailable');
+      if (retained) {
+        const session = await getSession();
+        const binding = await currentFileBinding(session);
+        if (!binding) return fail(409, 'not_logged_in');
+        const currentLogin = message => inboxLoginMatches(message, binding);
+        const inScope = message => maintenance || (ownerPrivate ? isRetainedOwner(message, session, binding) : currentLogin(message));
+        const needsReceipt = message => inScope(message) && !INBOX_RECEIPT.test(message._relay_inbox_receipt || '');
+        const needsReceipts = messages.some(needsReceipt);
+        if (needsReceipts) messages = messages.map(message => needsReceipt(message)
+          ? { ...message, _relay_inbox_receipt: cryptoImpl.randomUUID() } : message);
+        const visible = maintenance ? messages : messages.filter(inScope);
+        if (hasAmbiguousInboxReceipts(ownerPrivate ? messages.filter(currentLogin) : visible)) return fail(409, 'inbox_receipt_ambiguous');
+        if (needsReceipts) await writeJson(KEYS.inbox, messages);
+        const selected = limit === undefined ? visible : visible.slice(0, limit);
+        return json(200, { ok: true, retained: true, binding, entries: selected.map(m => ({
+          id: m._relay_inbox_receipt,
+          ...(maintenance && !inboxLoginMatches(m, binding) ? { message: {}, previous_login: true }
+            : { message: redacted ? redactInboxMessage(m) : inboxPayload(m) }),
+        })), ...(redacted ? { projection: 'redacted' } : {}), ...(ownerPrivate ? { scope: 'owner-private' } : {}),
+        ...(limit === undefined ? {} : { total_pending: visible.length, has_more: selected.length < visible.length }) });
+      }
+      if (acknowledge) {
+        // Legacy callers retain their destructive read semantics.
+        if (!(await rememberBeforeRemoving(messages))) return fail(500, 'inbox_dedupe_unavailable');
         await writeJson(KEYS.inbox, []);
       }
-      return json(200, { ok: true, messages });
+      return json(200, { ok: true, messages: messages.map(inboxPayload) });
+    });
+  }
+
+  function isRetainedOwner(message, session, binding) {
+    return message && inboxLoginMatches(message, binding) && message.from_user_id === session.ilink_user_id
+      && message.to_user_id === session.ilink_bot_id
+      && message.file_push_scope?.binding === binding && scopeId.test(message.file_push_scope?.conversation || '');
+  }
+
+  function retainedOwnerMessage(messages, id, session, binding) {
+    const matches = messages.filter(message => message?._relay_inbox_receipt === id);
+    return matches.length === 1 && isRetainedOwner(matches[0], session, binding) ? matches[0] : null;
+  }
+
+  async function inboxMedia(args) {
+    const { binding, id, index } = args;
+    if (!scopeId.test(binding || '') || typeof id !== 'string' || !INBOX_RECEIPT.test(id)
+        || !Number.isSafeInteger(index) || index < 0 || index > 255
+        || Object.keys(args).some(key => !['binding', 'id', 'index'].includes(key))) {
+      return fail(400, 'invalid_attachment_selection');
+    }
+    return withStateLock(async () => {
+      const session = await getSession();
+      if (binding !== await currentFileBinding(session)) return fail(409, 'binding_scope_changed');
+      const messages = await readInboxRecords();
+      if (!messages) return fail(500, 'inbox_state_unavailable');
+      const message = retainedOwnerMessage(messages, id, session, binding);
+      if (!message) return fail(404, 'attachment_unavailable');
+      const item = Array.isArray(message.item_list) ? message.item_list[index] : null;
+      const key = item?.type === 2 ? 'image_item' : item?.type === 4 ? 'file_item' : item?.type === 5 ? 'video_item' : '';
+      const entry = key ? item[key] : null;
+      const media = entry?.media;
+      if (!media || typeof media !== 'object' || Array.isArray(media)) return fail(404, 'attachment_unavailable');
+      const projected = {};
+      const copy = (target, source, field, max) => {
+        if (typeof source[field] === 'string' && source[field].length && source[field].length <= max) target[field] = source[field];
+      };
+      copy(projected, media, 'full_url', 8192);
+      copy(projected, media, 'encrypt_query_param', 32768);
+      copy(projected, media, 'aes_key', 256);
+      const selected = { media: projected };
+      if (key === 'file_item') copy(selected, entry, 'file_name', 256);
+      if (key === 'image_item') copy(selected, entry, 'aeskey', 256);
+      if ((!projected.full_url && !projected.encrypt_query_param) || (!projected.aes_key && !selected.aeskey)) {
+        return fail(404, 'attachment_unavailable');
+      }
+      return json(200, { ok: true, item: { type: item.type, [key]: selected } });
+    });
+  }
+
+  function retainedReplyEvidence(message) {
+    if (!Object.hasOwn(message, '_relay_inbox_reply')) return undefined;
+    const evidence = message._relay_inbox_reply;
+    if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)
+        || typeof evidence.digest !== 'string' || !scopeId.test(evidence.digest)
+        || (Object.hasOwn(evidence, 'message_id') && !isOutboundMessageId(evidence.message_id))) return null;
+    return evidence;
+  }
+
+  async function retainedReplyStatus(args) {
+    const { binding, id } = args;
+    if (typeof binding !== 'string' || !scopeId.test(binding) || typeof id !== 'string' || !INBOX_RECEIPT.test(id)
+        || Object.keys(args).some(key => key !== 'binding' && key !== 'id')) return fail(400, 'invalid_retained_reply_status');
+    return withStateLock(async () => {
+      const session = await getSession();
+      if (binding !== await currentFileBinding(session)) return fail(409, 'binding_scope_changed');
+      const messages = await readInboxRecords();
+      if (!messages) return fail(500, 'inbox_state_unavailable');
+      const message = retainedOwnerMessage(messages, id, session, binding);
+      if (!message) return fail(404, 'retained_reply_unavailable');
+      const prior = retainedReplyEvidence(message);
+      if (prior === null) return fail(500, 'inbox_reply_state_unavailable');
+      if (prior === undefined) return json(200, { ok: true, state: 'not_submitted' });
+      if (isOutboundMessageId(prior.message_id)) return json(200, { ok: true, state: 'confirmed', message_id: prior.message_id });
+      return json(200, { ok: true, state: 'confirmation_unknown' });
+    });
+  }
+
+  async function replyToRetainedInbox(args) {
+    const { binding, id, text } = args;
+    if (typeof binding !== 'string' || !scopeId.test(binding) || typeof id !== 'string' || !INBOX_RECEIPT.test(id)
+        || typeof text !== 'string' || !text.trim() || new TextEncoder().encode(text).byteLength > MAX_RETAINED_REPLY_BYTES
+        || Object.keys(args).some(key => !['binding', 'id', 'text'].includes(key))) {
+      return fail(400, 'invalid_retained_reply');
+    }
+    const digest = await scopeSign('retained-text-reply', binding, id, text);
+    const reserved = await withStateLock(async () => {
+      const session = await getSession();
+      if (binding !== await currentFileBinding(session)) return { response: fail(409, 'binding_scope_changed') };
+      const messages = await readInboxRecords();
+      if (!messages) return { response: fail(500, 'inbox_state_unavailable') };
+      const message = retainedOwnerMessage(messages, id, session, binding);
+      if (!message || typeof message.context_token !== 'string' || !message.context_token.trim()) {
+        return { response: fail(404, 'retained_reply_unavailable') };
+      }
+      const prior = retainedReplyEvidence(message);
+      if (prior === null) return { response: fail(500, 'inbox_reply_state_unavailable') };
+      if (prior !== undefined) {
+        if (prior.digest !== digest) return { response: fail(409, 'inbox_reply_conflict') };
+        if (isOutboundMessageId(prior.message_id)) {
+          return { response: json(200, { ok: true, message_id: prior.message_id, previously_confirmed: true }) };
+        }
+        return { response: fail(409, 'inbox_reply_unknown') };
+      }
+      // A crash after writing this reservation may mean the message reached WeChat.
+      // That receipt remains non-replayable until explicitly acknowledged.
+      message._relay_inbox_reply = { digest };
+      await writeJson(KEYS.inbox, messages);
+      return { session, contextToken: message.context_token };
+    });
+    if (reserved.response) return reserved.response;
+    if (!(await sameCurrentLogin(reserved.session))) return fail(409, 'binding_scope_changed');
+    const result = await sendMessage(reserved.session, { toUserId: reserved.session.ilink_user_id, text, contextToken: reserved.contextToken });
+    const proof = await result.json();
+    if (result.status !== 200 || !isOutboundMessageId(proof.message_id)) return fail(502, 'inbox_reply_unknown');
+    try {
+      await withStateLock(async () => {
+        const messages = await readInboxRecords();
+        if (!messages) return;
+        const message = messages.find(m => m?._relay_inbox_receipt === id && m._relay_inbox_reply?.digest === digest);
+        if (!message) return; // An explicit inbox ack already removed the source.
+        message._relay_inbox_reply.message_id = proof.message_id;
+        await writeJson(KEYS.inbox, messages);
+      });
+    } catch { /* the original reservation already prevents resubmission */ }
+    return json(200, { ok: true, message_id: proof.message_id });
+  }
+
+  async function ackRetainedInbox({ binding, ids, scope }) {
+    if (scope !== undefined && scope !== 'maintenance') return fail(400, 'invalid_inbox_scope');
+    if (!scopeId.test(binding || '') || !Array.isArray(ids) || !ids.length || ids.length > INBOX_LIMIT
+        || ids.some(id => typeof id !== 'string' || !INBOX_RECEIPT.test(id))) return fail(400, 'invalid_inbox_receipt');
+    return withStateLock(async () => {
+      if (binding !== await currentFileBinding(await getSession())) return fail(409, 'binding_scope_changed');
+      const confirmed = new Set(ids);
+      const current = await readInboxRecords();
+      if (!current) return fail(500, 'inbox_state_unavailable');
+      const scoped = scope === 'maintenance' ? current : current.filter(m => inboxLoginMatches(m, binding));
+      if (hasAmbiguousInboxReceipts(scoped, confirmed)) return fail(409, 'inbox_receipt_ambiguous');
+      const removed = scoped.filter(m => confirmed.has(m._relay_inbox_receipt));
+      const toRemove = new Set(removed);
+      const remaining = current.filter(m => !toRemove.has(m));
+      if (removed.length) {
+        if (!(await rememberBeforeRemoving(removed))) return fail(500, 'inbox_dedupe_unavailable');
+        await writeJson(KEYS.inbox, remaining);
+      }
+      return json(200, { ok: true, acknowledged: current.length - remaining.length });
     });
   }
 
@@ -554,7 +933,7 @@ export function createRelay({
       return { error: 'voice_not_supported' };
     }
     const itemList = [];
-    if (typeof payload.text === 'string' && payload.text) {
+    if (typeof payload.text === 'string' && payload.text.trim()) {
       itemList.push({ type: 1, text_item: { text: payload.text } });
     }
     const img = payload.imageItem ?? (payload.image ? { media: payload.image } : null);
@@ -590,8 +969,8 @@ export function createRelay({
     const built = buildOutboundItemList(payload);
     if (built.error) return fail(400, built.error);
 
-    const cid = clientId(now);
-    const { data, error, status } = await upstream(session, '/ilink/bot/sendmessage', {
+    const cid = clientId(cryptoImpl);
+    const { data, error, status, httpStatus } = await upstream(session, '/ilink/bot/sendmessage', {
       body: {
         msg: {
           from_user_id: '',
@@ -614,8 +993,9 @@ export function createRelay({
     if (errCode !== 0) {
       return fail(502, 'upstream_error', { ret: errCode });
     }
-    // Iron rule: no message_id means it did not go out, whatever ret says.
-    if (data.message_id == null || String(data.message_id).trim() === '') {
+    // A receipt must come in a successful response; neither a failed response nor
+    // a missing message_id proves non-delivery.
+    if (!isSuccessfulHttpStatus(httpStatus) || !isOutboundMessageId(data.message_id)) {
       return fail(502, 'send_not_confirmed');
     }
     return json(200, { ok: true, message_id: data.message_id, client_id: cid });
@@ -623,6 +1003,7 @@ export function createRelay({
 
   async function send(body) {
     const session = await getSession();
+    if (body?.reply_binding != null && !(await acceptsReplyBinding(session, body.reply_binding))) return fail(409, 'binding_scope_changed');
     if (!session?.bot_token) return fail(409, 'not_logged_in');
     if (!body?.to_user_id || typeof body.to_user_id !== 'string' || !body.to_user_id.trim()) {
       return fail(400, 'missing_to_user_id');
@@ -648,6 +1029,7 @@ export function createRelay({
   // recent context_token cached from that user's last message.
   async function push(body) {
     const session = await getSession();
+    if (body?.reply_binding != null && !(await acceptsReplyBinding(session, body.reply_binding))) return fail(409, 'binding_scope_changed');
     if (!session?.bot_token) return fail(409, 'not_logged_in');
     const toUserId = body?.to_user_id || session.ilink_user_id || '';
     if (!toUserId) return fail(400, 'missing_to_user_id');
@@ -658,8 +1040,9 @@ export function createRelay({
       contextToken = scoped.token;
     } else {
       const ctxCache = await readJson(KEYS.contextTokens, {});
-      contextToken = ctxCache[toUserId]?.token;
+      contextToken = contextFromLogin(ctxCache[toUserId], await currentFileBinding(session))?.token;
       if (!contextToken) return fail(409, 'no_context_token');
+      if (!(await sameCurrentLogin(session))) return fail(409, 'binding_scope_changed');
     }
     return sendMessage(session, {
       toUserId,
@@ -681,13 +1064,16 @@ export function createRelay({
   async function typing(body, typingStatus) {
     const session = await getSession();
     if (!session?.bot_token) return fail(409, 'not_logged_in');
+    if (body?.reply_binding != null && !(await acceptsReplyBinding(session, body.reply_binding))) return fail(409, 'binding_scope_changed');
     const toUserId = body?.to_user_id || '';
     if (!toUserId || typeof toUserId !== 'string') return fail(400, 'missing_to_user_id');
 
+    const loginScope = await scopeSign('typing-ticket-login', session.bot_token, session.ilink_bot_id ?? '', session.ilink_user_id ?? '');
     const tickets = await readJson(KEYS.typingTickets, {});
-    let ticket = tickets[toUserId]?.ticket || '';
-    const fetchedAt = tickets[toUserId]?.at || 0;
-    if (!ticket || now() - fetchedAt > TYPING_TICKET_TTL_MS) {
+    let record = tickets[toUserId];
+    const age = now() - record?.at;
+    if (record?.loginScope !== loginScope || typeof record.ticket !== 'string' || !record.ticket.trim()
+        || !Number.isFinite(age) || age < 0 || age > TYPING_TICKET_TTL_MS) {
       const cfg = await upstream(session, '/ilink/bot/getconfig', {
         body: {
           ilink_user_id: toUserId,
@@ -700,18 +1086,28 @@ export function createRelay({
         await expireSession(session.bot_token);
         return fail(401, 'session_expired');
       }
+      if (!isSuccessfulHttpStatus(cfg.httpStatus) || Array.isArray(cfg.data)) return fail(502, 'upstream_bad_response');
       const cfgErr = upstreamErrorCode(cfg.data);
+      if (!Number.isSafeInteger(cfgErr)) return fail(502, 'upstream_bad_response');
       if (cfgErr !== 0) return fail(502, 'upstream_error', { ret: cfgErr });
-      ticket = cfg.data?.typing_ticket || '';
-      if (!ticket) return fail(502, 'no_typing_ticket');
-      tickets[toUserId] = { ticket, at: now() };
-      await writeJson(KEYS.typingTickets, tickets);
+      const ticket = cfg.data?.typing_ticket;
+      if (typeof ticket !== 'string' || !ticket.trim()) return fail(502, 'no_typing_ticket');
+      record = { ticket, at: now(), loginScope };
+      const kept = await withStateLock(async () => {
+        if (!(await sameCurrentLogin(session))) return false;
+        const current = await readJson(KEYS.typingTickets, {});
+        current[toUserId] = record;
+        await writeJson(KEYS.typingTickets, current);
+        return true;
+      });
+      if (!kept) return fail(409, 'binding_scope_changed');
     }
 
+    if (!(await sameCurrentLogin(session))) return fail(409, 'binding_scope_changed');
     const res = await upstream(session, '/ilink/bot/sendtyping', {
       body: {
         ilink_user_id: toUserId,
-        typing_ticket: ticket,
+        typing_ticket: record.ticket,
         status: typingStatus,
         base_info: BASE_INFO,
       },
@@ -721,39 +1117,51 @@ export function createRelay({
       await expireSession(session.bot_token);
       return fail(401, 'session_expired');
     }
+    if (!isSuccessfulHttpStatus(res.httpStatus) || Array.isArray(res.data)) return fail(502, 'upstream_bad_response');
     const resErr = upstreamErrorCode(res.data);
+    if (!Number.isSafeInteger(resErr)) return fail(502, 'upstream_bad_response');
     if (resErr !== 0) {
-      // Evict stale ticket on upstream error so next typing call refreshes immediately.
-      if (tickets[toUserId]) {
-        delete tickets[toUserId];
-        await writeJson(KEYS.typingTickets, tickets);
-      }
+      // Evict only the same ticket, not a newer login or a concurrent refresh.
+      await withStateLock(async () => {
+        if (!(await sameCurrentLogin(session))) return;
+        const current = await readJson(KEYS.typingTickets, {});
+        const active = current[toUserId];
+        if (active?.loginScope === loginScope && active.ticket === record.ticket && active.at === record.at) {
+          delete current[toUserId];
+          await writeJson(KEYS.typingTickets, current);
+        }
+      });
       return fail(502, 'upstream_error', { ret: resErr });
     }
     return json(200, { ok: true, status: typingStatus });
   }
 
-  async function whoami() {
+  async function whoami(url) {
     const [session, ctxCache] = await Promise.all([
       getSession(),
       readJson(KEYS.contextTokens, {}),
     ]);
     const botId = session?.ilink_bot_id ? String(session.ilink_bot_id) : '';
     const ownerId = session?.ilink_user_id ?? '';
-    const ownerCtx = ownerId ? ctxCache[ownerId] : null;
+    const binding = await currentFileBinding(session);
+    const ownerCtx = ownerId ? contextFromLogin(ctxCache[ownerId], binding) : null;
     return json(200, {
       ok: true,
       logged_in: Boolean(session?.bot_token),
       bot_tail: botId ? botId.slice(-4) : '',
       owner_user_id: ownerId,
-      file_push_binding: await currentFileBinding(session),
+      file_push_binding: binding,
       has_owner_context_token: Boolean(ownerCtx?.token),
+      ...(url.searchParams.get('reminder_scope') === '1' ? { owner_private_scope:
+        ownerCtx?.token && ownerCtx.filePushScope?.binding === binding && scopeId.test(ownerCtx.filePushScope?.conversation || '')
+          ? { binding, conversation: ownerCtx.filePushScope.conversation } : null } : {}),
       owner_context_token_age_ms: ownerCtx?.at ? Math.max(0, now() - ownerCtx.at) : null,
     });
   }
 
   async function mediaUploadUrl(body) {
     const session = await getSession();
+    if (body?.reply_binding != null && !(await acceptsReplyBinding(session, body.reply_binding))) return fail(409, 'binding_scope_changed');
     if (!session?.bot_token) return fail(409, 'not_logged_in');
     if (body?.file_push_scope != null) {
       const scoped = await acceptFileScope(session, body.to_user_id, body.file_push_scope);
@@ -766,11 +1174,14 @@ export function createRelay({
     if (body?.media_type !== undefined && ![1, 2, 3].includes(mediaType)) {
       return fail(400, 'invalid_media_type');
     }
-    const { base_info: _ignored, ...fields } = body ?? {};
-    const { data, error, status } = await upstream(session, '/ilink/bot/getuploadurl', {
+    const { base_info: _ignored, file_push_scope: _fileScope, reply_binding: _replyBinding, ...fields } = body ?? {};
+    const { data, error, status, httpStatus } = await upstream(session, '/ilink/bot/getuploadurl', {
       body: { ...fields, base_info: BASE_INFO },
     });
     if (error) return fail(status, error);
+    if ((body?.reply_binding != null || body?.file_push_scope != null) && !(await sameCurrentLogin(session))) {
+      return fail(409, 'binding_scope_changed');
+    }
     if (isExpired(data)) {
       await expireSession(session.bot_token);
       return fail(401, 'session_expired');
@@ -779,12 +1190,8 @@ export function createRelay({
     if (errCode !== 0) {
       return fail(502, 'upstream_error', { ret: errCode });
     }
-    return json(200, {
-      ok: true,
-      upload_param: data.upload_param ?? null,
-      upload_full_url: data.upload_full_url ?? null,
-      thumb_upload_param: data.thumb_upload_param ?? null,
-    });
+    const ticket = isSuccessfulHttpStatus(httpStatus) ? readUploadTicket(data) : null;
+    return ticket ? json(200, { ok: true, ...ticket }) : fail(502, 'upload_url_not_returned');
   }
 
   async function logout() {
@@ -824,12 +1231,17 @@ export function createRelay({
       if (method === 'GET' && path === '/login/status') return await loginStatus(url);
       if (method === 'POST' && path === '/poll') return await poll(body);
       if (method === 'GET' && path === '/inbox') return await inbox(url);
+      if (method === 'GET' && path === '/inbox/status') return await inboxStatus(url);
+      if (method === 'POST' && path === '/inbox/media') return await inboxMedia(body);
+      if (method === 'POST' && path === '/inbox/reply') return await replyToRetainedInbox(body);
+      if (method === 'POST' && path === '/inbox/reply/status') return await retainedReplyStatus(body);
+      if (method === 'POST' && path === '/inbox/ack') return await ackRetainedInbox(body);
       if (method === 'POST' && path === '/media/upload_url') return await mediaUploadUrl(body);
       if (method === 'POST' && path === '/send') return await send(body);
       if (method === 'POST' && path === '/push') return await push(body);
       if (method === 'POST' && path === '/typing/start') return await typing(body, 1);
       if (method === 'POST' && path === '/typing/stop') return await typing(body, 2);
-      if (method === 'GET' && path === '/whoami') return await whoami();
+      if (method === 'GET' && path === '/whoami') return await whoami(url);
       if (method === 'POST' && path === '/logout') return await logout();
     } catch {
       return fail(500, 'internal_error');

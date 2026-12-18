@@ -1,3 +1,4 @@
+import { webcrypto } from 'node:crypto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
@@ -34,6 +35,7 @@ test('v1.5: concurrent /poll calls serialize and never rewind cursor backwards',
   let n = 0;
   const store = memoryStore();
   const relay = createRelay({
+    cryptoImpl: webcrypto,
     store,
     relayToken: TOKEN,
     fetchImpl: async (url, opts = {}) => {
@@ -86,6 +88,7 @@ test('v1.5: stale in-flight -14 does NOT wipe a freshly confirmed login session'
   let loginStep = 0;
 
   const relay = createRelay({
+    cryptoImpl: webcrypto,
     store,
     relayToken: TOKEN,
     fetchImpl: async (url) => {
@@ -120,7 +123,8 @@ test('v1.5: stale in-flight -14 does NOT wipe a freshly confirmed login session'
   // Now old poll finishes with -14
   releaseOldPoll();
   const oldPollRes = await oldPollPromise;
-  assert.equal(oldPollRes.status, 401);
+  assert.equal(oldPollRes.status, 409);
+  assert.deepEqual(await oldPollRes.json(), { ok: false, error: 'binding_scope_changed' });
 
   // Fresh session MUST still be intact!
   const stored = JSON.parse(store.map.get('session'));
@@ -132,6 +136,7 @@ test('v1.5: stale in-flight -14 does NOT wipe a freshly confirmed login session'
 test('v1.5: short peek poll timeout returns clean 200 idle without 504 error', async () => {
   const store = memoryStore();
   const relay = createRelay({
+    cryptoImpl: webcrypto,
     store,
     relayToken: TOKEN,
     fetchImpl: async (url, opts = {}) => {
@@ -170,6 +175,7 @@ test('v1.5: short peek poll timeout returns clean 200 idle without 504 error', a
 test('v1.5: poll filters out bot self-echoes (message_type=2 and bot id) while advancing cursor', async () => {
   const store = memoryStore();
   const relay = createRelay({
+    cryptoImpl: webcrypto,
     store,
     relayToken: TOKEN,
     fetchImpl: async (url) => {
@@ -209,6 +215,7 @@ test('v1.5: poll filters out bot self-echoes (message_type=2 and bot id) while a
 test('v1.5: voice red-line blocks string media_type "4", string item type "3", invalid media_type, and replyHasVoice', async () => {
   const store = memoryStore();
   const relay = createRelay({
+    cryptoImpl: webcrypto,
     store,
     relayToken: TOKEN,
     fetchImpl: async (url) => {
@@ -321,7 +328,8 @@ test('v1.5: webhook adapter aborts hung endpoint on timeoutMs', async () => {
       });
     }),
   });
-  await assert.rejects(() => adapter.onMessage({ message_id: 1, from_user_id: 'u1', text: 'x' }), /timeout abort/);
+  await assert.rejects(() => adapter.onMessage({ message_id: 1, from_user_id: 'u1', text: 'x' }),
+    e => e.message === 'webhook_delivery_unknown' && e.cause?.name === 'AbortError');
 });
 
 test('v1.5: whoami reports context_token health without leaking token & bare baseurl normalizes', async () => {
@@ -329,6 +337,7 @@ test('v1.5: whoami reports context_token health without leaking token & bare bas
   let nowVal = 1700000000000;
   const store = memoryStore();
   const relay = createRelay({
+    cryptoImpl: webcrypto,
     store,
     relayToken: TOKEN,
     now: () => nowVal,

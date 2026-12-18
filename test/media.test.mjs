@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   ITEM_TYPE,
   UPLOAD_MEDIA_TYPE,
@@ -14,6 +14,8 @@ import {
   encryptAesEcb,
   extractMediaRefs,
   parseAesKey,
+  resolveCdnDownloadUrl,
+  resolveCdnUploadUrl,
   uploadMedia,
 } from '../src/media.mjs';
 
@@ -40,6 +42,19 @@ test('media: parseAesKey supports raw 16B base64, 32-char hex base64, and raw 32
   assert.deepEqual(parseAesKey(b64HexAscii), key);
   assert.throws(() => parseAesKey('not-a-valid-key'), /invalid_aes_key/);
   assert.throws(() => parseAesKey(''), /missing_aes_key/);
+});
+
+test('media accepts only provider URLs without embedded user information or fragments',()=>{
+  const host='novac2c.cdn.weixin.qq.com';
+  const plain='https://'+host+'/c2c/download?encrypted_query_param=opaque';
+  assert.equal(resolveCdnDownloadUrl({media:{full_url:plain}}),plain);
+  for(const value of ['https://synthetic:placeholder@'+host+'/c2c/download',plain+'#ignored-fragment']){
+    assert.throws(()=>resolveCdnDownloadUrl({media:{full_url:value}}),/missing_encrypt_query_param/);
+    assert.throws(()=>resolveCdnUploadUrl({upload_full_url:value}),/missing_upload_param/);
+    assert.match(resolveCdnDownloadUrl({media:{full_url:value,encrypt_query_param:'known opaque fixture'}}),/encrypted_query_param=known%20opaque%20fixture$/);
+    assert.match(resolveCdnUploadUrl({upload_full_url:value,upload_param:'known opaque fixture',filekey:'synthetic'}),/encrypted_query_param=known%20opaque%20fixture&filekey=synthetic$/);
+    assert.throws(()=>resolveCdnDownloadUrl({media:{full_url:value},allowAnyHost:true}),/missing_encrypt_query_param/);
+  }
 });
 
 test('media: uploadMedia encrypts image/file/video with distinct media_type enums and verifies ciphertext', async () => {
@@ -200,6 +215,23 @@ test('media: downloadMedia supports HTTP Range resume (206), decrypts, and write
   }
 });
 
+test('media restarts at byte zero when an encrypted CDN object changes between ranges', async()=>{
+  const key=Buffer.alloc(16,6), first=Buffer.alloc(36,65), latest=Buffer.alloc(36,66);
+  const old=encryptAesEcb(first,key), current=encryptAesEcb(latest,key), part=16, calls=[];
+  const result=await downloadMedia({
+    media:{encrypt_query_param:'offline-versioned-range',aes_key:key.toString('hex')},
+    sleep:async()=>{},maxAttempts:3,
+    fetchImpl:async(_url,{headers})=>{
+      calls.push([headers.Range??null,headers['If-Range']??null]);
+      if(calls.length===1)return new Response(old.subarray(0,part),{status:206,headers:{etag:'"first"','content-range':'bytes 0-15/'+old.length}});
+      if(calls.length===2)return new Response(current.subarray(part),{status:206,headers:{etag:'"updated"','content-range':'bytes 16-'+(current.length-1)+'/'+current.length}});
+      return new Response(current,{status:200,headers:{etag:'"updated"','content-length':String(current.length)}});
+    },
+  });
+  assert.deepEqual(calls,[[null,null],['bytes=16-','"first"'],[null,null]]);
+  assert.deepEqual(result.buffer,latest);
+});
+
 test('media: extractMediaRefs finds image, file, and video attachments', () => {
   const refs = extractMediaRefs([
     { type: 1, text_item: { text: 'look' } },
@@ -211,4 +243,96 @@ test('media: extractMediaRefs finds image, file, and video attachments', () => {
   assert.deepEqual(refs.map((r) => r.kind), ['image', 'file', 'video']);
   assert.equal(refs[1].file_name, 'a.pdf');
   assert.equal(refs[1].size, 2048);
+});
+
+test('media rejects a partial body whose byte count contradicts Content-Range', async () => {
+  const key=Buffer.alloc(16,5);
+  const cipher=encryptAesEcb(Buffer.from('synthetic little file'),key);
+  await assert.rejects(downloadMedia({
+    media:{encrypt_query_param:'offline-range',aes_key:key.toString('hex')},
+    maxAttempts:1,
+    fetchImpl:async()=>new Response(cipher,{status:206,headers:{'content-range':'bytes 0-0/'+cipher.length}}),
+  }),/cdn_download_invalid_range/);
+});
+
+test('media stops reading an unbounded response at its encrypted byte limit', async () => {
+  const key=Buffer.alloc(16,2);
+  let produced=0,cancelled=false,fetches=0;
+  const body=new ReadableStream({
+    pull(controller) {
+      if (produced===12) controller.close();
+      else {
+        produced++;
+        controller.enqueue(new Uint8Array(8));
+      }
+    },
+    cancel() { cancelled=true; },
+  });
+  await assert.rejects(downloadMedia({
+    media:{encrypt_query_param:'offline-capped',aes_key:key.toString('hex')},
+    maxBytes:16,
+    fetchImpl:async()=>{fetches++;return new Response(body);},
+  }),/media_download_too_large:/);
+  assert.equal(fetches,1,'do not retry an oversized response');
+  assert.equal(cancelled,true,'abort the oversized response even without Content-Length');
+  assert.ok(produced<12,'avoid reading all bytes before enforcing the cap');
+});
+
+test('media keeps a valid streamed response exactly at the limit', async () => {
+  const key=Buffer.alloc(16,2);
+  const plain=Buffer.from('small offline fixture');
+  const cipher=encryptAesEcb(plain,key);
+  const body=new ReadableStream({
+    start(controller) {
+      controller.enqueue(cipher.subarray(0,7));
+      controller.enqueue(cipher.subarray(7));
+      controller.close();
+    },
+  });
+  const result=await downloadMedia({
+    media:{encrypt_query_param:'offline-capped',aes_key:key.toString('hex')},
+    maxBytes:cipher.length,
+    fetchImpl:async()=>new Response(body),
+  });
+  assert.deepEqual(result.buffer,plain);
+});
+
+test('media discards a response whose declared length is already too large', async () => {
+  const key=Buffer.alloc(16,2);
+  let cancelled=false;
+  const body=new ReadableStream({cancel(){cancelled=true;}});
+  await assert.rejects(downloadMedia({
+    media:{encrypt_query_param:'offline-capped',aes_key:key.toString('hex')},
+    maxBytes:16,
+    fetchImpl:async()=>new Response(body,{headers:{'content-length':'80'}}),
+  }),/media_download_too_large:80>16/);
+  assert.equal(cancelled,true);
+});
+
+test('media download stops on a synthetic redirect without retry or revealing the location',async()=>{
+  const requests=[];
+  await assert.rejects(downloadMedia({kind:'file',media:{encrypt_query_param:'fixture-media'},aeskey:'abcd'.repeat(8),
+    fetchImpl:async(_url,opts)=>{
+      requests.push(opts.redirect);
+      return new Response(null,{status:307,headers:{location:'/fixture-no-follow-location'}});
+    },
+    maxAttempts:3,sleep:async()=>{},
+  }),{message:'cdn_redirect_refused'});
+  assert.deepEqual(requests,['manual']);
+});
+
+test('Webhook attachment root rejects a directory link resolving outside before reading its fixture file',async t=>{
+  const parent=realpathSync(tmpdir());
+  const root=mkdtempSync(join(parent,'webhook-output-link-'));
+  t.after(()=>{assert.equal(dirname(realpathSync(root)),parent);rmSync(root,{recursive:true,force:true,maxRetries:10,retryDelay:30});});
+  const allowed=join(root,'allowed'), other=join(root,'other');
+  mkdirSync(allowed); mkdirSync(other);
+  writeFileSync(join(other,'synthetic.txt'),'outside-only test content');
+  try { symlinkSync(other,join(allowed,'linked'),process.platform==='win32'?'junction':'dir'); }
+  catch(error){ if(['EPERM','EACCES','ENOSYS'].includes(error.code)){ t.skip('directory links unavailable'); return; } throw error; }
+  let requested=false;
+  await assert.rejects(uploadMedia({kind:'file',filePath:'linked/synthetic.txt',sourceRoot:realpathSync(allowed),
+    toUserId:'offline-owner',async requestUploadUrl(){requested=true;throw new Error('unexpected upload');},
+  }),{message:'webhook_output_refused'});
+  assert.equal(requested,false);
 });

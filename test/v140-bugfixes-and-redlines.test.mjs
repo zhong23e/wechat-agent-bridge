@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, webcrypto } from 'node:crypto';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -45,6 +45,7 @@ const confirmedRoute = {
 
 function makeRelay(routes, { calls = [], store = memoryStore(), now = () => 1700000000000 } = {}) {
   const relay = createRelay({
+    cryptoImpl: webcrypto,
     store,
     relayToken: TOKEN,
     now,

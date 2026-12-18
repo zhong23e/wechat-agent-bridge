@@ -11,7 +11,7 @@ body:
     id: bridge-version
     attributes:
       label: Bridge version or commit / 桥版本或提交
-      placeholder: v2.0
+      placeholder: v2.1
     validations:
       required: true
   - type: input

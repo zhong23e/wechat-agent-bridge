@@ -7,11 +7,21 @@
 // 30 days TTL, max 10,000 entries, atomic 0600 storage) lets any AI see what
 // the user quoted.
 
-import { existsSync, readFileSync } from 'node:fs';
-import { writeFileAtomic } from './fs-utils.mjs';
+import { lstatSync } from 'node:fs';
+import { readStableRegularText, writeFileAtomic } from './fs-utils.mjs';
 
 const DEFAULT_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const DEFAULT_MAX_ENTRIES = 10_000;
+const MAX_QUOTE_HISTORY_READ_BYTES = 128 * 1024 * 1024;
+const MAX_QUOTE_TEXT = 2000, MAX_QUOTE_TITLE = 256, MAX_QUOTE_NAME = 128;
+function boundedQuoteString(value, limit) {
+  if (typeof value !== 'string') return '';
+  const clipped = value.slice(0, limit);
+  const last = clipped.charCodeAt(clipped.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? clipped.slice(0, -1) : clipped;
+}
+const quoteMediaName = value => typeof value === 'string'
+  ? boundedQuoteString(value.replace(/[\x00-\x1f\x7f]/g, '').trim(), MAX_QUOTE_NAME) : '';
 
 export function extractQuoteRefId(msg) {
   if (!msg || typeof msg !== 'object') return null;
@@ -52,7 +62,7 @@ export function extractInlineRefMsg(msg) {
     }
   }
   for (const ref of candidates) {
-    const title = typeof ref.title === 'string' ? ref.title.trim() : '';
+    const title = typeof ref.title === 'string' ? boundedQuoteString(ref.title.trim(), MAX_QUOTE_TITLE) : '';
     const mi = ref.message_item && typeof ref.message_item === 'object' ? ref.message_item : null;
     let text = '';
     const mediaNames = [];
@@ -62,7 +72,7 @@ export function extractInlineRefMsg(msg) {
       if (typeof mi.text_item?.text === 'string' && mi.text_item.text.trim()) {
         text = mi.text_item.text.trim();
       } else if (mi.file_item) {
-        mediaNames.push(mi.file_item.file_name || 'file');
+        mediaNames.push(quoteMediaName(mi.file_item.file_name) || 'file');
       } else if (mi.image_item) {
         mediaNames.push('image');
       } else if (mi.video_item) {
@@ -78,13 +88,22 @@ export function extractInlineRefMsg(msg) {
     if (text || title || mediaNames.length) {
       return {
         title,
-        text: text.slice(0, 2000),
+        text: boundedQuoteString(text, MAX_QUOTE_TEXT),
         media_names: mediaNames,
         source: 'inline_ref_msg',
       };
     }
   }
   return null;
+}
+
+function quoteKey(refId, scope) {
+  if (refId == null || (typeof refId !== 'string' && typeof refId !== 'number')) return null;
+  const id = String(refId);
+  if (!id || id[0] === '@' || id === '__proto__') return null;
+  if (scope === undefined) return id; // Explicit legacy mode only.
+  const valid = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+  return scope && valid(scope.binding) && valid(scope.conversation) ? '@' + scope.binding + ':' + scope.conversation + ':' + id : null;
 }
 
 export class QuoteIndex {
@@ -94,47 +113,73 @@ export class QuoteIndex {
     this.maxEntries = maxEntries;
     this.now = now;
     this.entries = {};
-    if (file && existsSync(file)) {
-      try {
-        const parsed = JSON.parse(readFileSync(file, 'utf8'));
-        if (parsed && typeof parsed === 'object') this.entries = parsed;
-      } catch {
-        this.entries = {};
-      }
+    this.historyState = ttlMs > 0 ? 'ready' : 'disabled';
+    if (this.historyState === 'disabled' || !file) return;
+    try {
+      if (!lstatSync(file).isFile()) throw new Error('invalid_quote_history');
+      const raw = readStableRegularText(file, MAX_QUOTE_HISTORY_READ_BYTES, { fatalUtf8: true });
+      const parsed = raw === null ? null : JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || Object.values(parsed).some(value =>
+        !value || typeof value.text !== 'string' || !Number.isSafeInteger(value.at))) throw new Error('invalid_quote_history');
+      this.entries = parsed;
+    } catch (error) {
+      if (error.code !== 'ENOENT') this.historyState = 'unavailable';
     }
   }
 
-  record({ message_id, from_user_id = '', text = '', media_names = [] }) {
-    if (message_id == null || message_id === '') return;
-    const id = String(message_id);
-    this.entries[id] = {
-      message_id: id,
+  note({ message_id, from_user_id = '', text = '', media_names = [] }, scope) {
+    const key = quoteKey(message_id, scope);
+    if (!key) return false;
+    this.entries[key] = {
+      message_id: String(message_id),
       from_user_id: String(from_user_id),
-      text: String(text || '').slice(0, 2000),
-      media_names: Array.isArray(media_names) ? media_names.slice(0, 4) : [],
+      text: boundedQuoteString(String(text || ''), MAX_QUOTE_TEXT),
+      media_names: Array.isArray(media_names) ? media_names.slice(0, 4).map(quoteMediaName).filter(Boolean) : [],
       at: this.now(),
     };
+    return true;
+  }
+
+  record(entry, scope) {
+    this.recordMany([[entry, scope]]);
+  }
+
+  recordMany(notes) {
+    if (this.historyState !== 'ready') return;
+    let changed = false;
+    for (const [entry, scope] of notes) if (this.note(entry, scope)) changed = true;
+    if (!changed) return;
     this.prune();
     this.save();
   }
 
-  lookup(refId) {
-    if (refId == null || refId === '') return null;
-    const entry = this.entries[String(refId)];
+  lookup(refId, scope) {
+    if (this.historyState !== 'ready') return null;
+    const key = quoteKey(refId, scope);
+    if (!key || !Object.hasOwn(this.entries, key)) return null;
+    const entry = this.entries[key];
     if (!entry) return null;
     if (this.now() - entry.at > this.ttlMs) {
-      delete this.entries[String(refId)];
+      delete this.entries[key];
       return null;
     }
-    return entry;
+    const title = boundedQuoteString(entry.title, MAX_QUOTE_TITLE);
+    return {
+      message_id: String(refId),
+      from_user_id: boundedQuoteString(entry.from_user_id, 256),
+      text: boundedQuoteString(entry.text, MAX_QUOTE_TEXT),
+      media_names: Array.isArray(entry.media_names) ? entry.media_names.slice(0, 4).map(quoteMediaName).filter(Boolean) : [],
+      at: entry.at,
+      ...(title ? { title } : {}),
+    };
   }
 
-  enrichMessage(msg) {
+  enrichMessage(msg, scope) {
     const refId = extractQuoteRefId(msg);
     const inline = extractInlineRefMsg(msg);
     if (!refId && !inline) return msg;
 
-    const quoted = refId ? this.lookup(refId) : null;
+    const quoted = refId ? this.lookup(refId, scope) : null;
     if (quoted) {
       const mergedQuoted = inline?.title && !quoted.title
         ? { ...quoted, title: inline.title }

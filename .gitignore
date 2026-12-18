@@ -13,6 +13,8 @@
 .quote-index.json
 .dead-letter.json
 .requeue.json
+.requeue.json.access.lock
+.requeue.json.access.lock.reclaim
 .bridge.lock
 .watchdog.json
 .maintenance

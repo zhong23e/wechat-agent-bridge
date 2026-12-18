@@ -14,7 +14,7 @@
 // (.relay-token / local-state/) already exist and bindings/default/ does not,
 // those legacy paths are honored seamlessly.
 
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { readNonSecretEnvFile } from './fs-utils.mjs';
 
@@ -28,15 +28,26 @@ export function validateBindingName(name) {
   return normalized;
 }
 
+function checkedBindingDirectory(path) {
+  let info;
+  try { info = lstatSync(path); }
+  catch (error) { if (error.code === 'ENOENT') return false; throw new Error('binding_directory_unavailable'); }
+  if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('binding_directory_unavailable');
+  return true;
+}
+
 export function resolveBindingPaths({ repoDir, binding = 'default', defaultPort = 8787 } = {}) {
   const name = validateBindingName(binding);
   const bindingsRoot = join(repoDir, 'bindings');
   const bindingDir = join(bindingsRoot, name);
 
   // Backwards compatibility for legacy single-account layout on "default"
+  const resolved = checkedBindingDirectory(bindingsRoot) && checkedBindingDirectory(bindingDir);
+  const exactName = !resolved || readdirSync(bindingsRoot).includes(name);
   const useLegacy = name === 'default'
-    && !existsSync(bindingDir)
+    && (!resolved || !exactName)
     && (existsSync(join(repoDir, 'local-state')) || existsSync(join(repoDir, '.relay-token')));
+  if (!exactName && !useLegacy) throw new Error('binding_name_case_mismatch');
 
   const baseDir = useLegacy ? repoDir : bindingDir;
   const stateDir = useLegacy ? join(repoDir, 'local-state') : join(bindingDir, 'state');
@@ -60,6 +71,9 @@ export function resolveBindingPaths({ repoDir, binding = 'default', defaultPort 
     quoteIndexFile: join(baseDir, '.quote-index.json'),
     deadLetterFile: join(baseDir, '.dead-letter.json'),
     requeueFile: join(baseDir, '.requeue.json'),
+    requeueDispatchFile: join(baseDir, '.run', 'requeue-dispatch.json'),
+    requeueReviewFile: join(baseDir, '.run', 'requeue-dispatch-reviewed.json'),
+    requeueShutdownDir: join(baseDir, '.run', 'requeue-shutdown'),
     bridgeLockFile: join(baseDir, '.bridge.lock'),
     watchdogFile: join(baseDir, '.watchdog.json'),
     maintenanceFile: join(baseDir, '.maintenance'),
@@ -68,11 +82,17 @@ export function resolveBindingPaths({ repoDir, binding = 'default', defaultPort 
   };
 }
 
-// List all configured bindings without exposing any tokens or secrets.
-export function listBindings(repoDir) {
+// The old root/project fallbacks belong only to the original default binding.
+export function relayTokenCandidates(paths, repoDir, legacyProjectDir) {
+  if (paths.name !== 'default') return [paths.tokenFile];
+  return [...new Set([paths.tokenFile, join(repoDir, '.relay-token'),
+    ...(legacyProjectDir ? [join(legacyProjectDir, '.relay-token')] : [])])];
+}
+
+function bindingNames(repoDir) {
   const names = new Set();
   const bindingsRoot = join(repoDir, 'bindings');
-  if (existsSync(bindingsRoot)) {
+  if (checkedBindingDirectory(bindingsRoot)) {
     for (const entry of readdirSync(bindingsRoot, { withFileTypes: true })) {
       if (entry.isDirectory() && BINDING_NAME_RE.test(entry.name)) {
         names.add(entry.name);
@@ -83,17 +103,65 @@ export function listBindings(repoDir) {
     names.add('default');
   }
 
-  return [...names].sort().map((name) => {
+  return [...names].sort();
+}
+
+// A local-only inventory for issue reports: count regular files, never read their contents.
+export function summarizeBindings(repoDir) {
+  const names = bindingNames(repoDir);
+  const counts = { binding_count: names.length, legacy_layout_count: 0, config_file_count: 0,
+    relay_token_file_count: 0, saved_session_count: 0, session_alert_file_count: 0 };
+  function present(path) {
+    try { return lstatSync(path).isFile() ? 1 : 0; }
+    catch { return 0; }
+  }
+  for (const name of names) {
     const paths = resolveBindingPaths({ repoDir, binding: name });
-    const cfg = readNonSecretEnvFile(paths.envFile);
+    counts.legacy_layout_count += Number(paths.legacy);
+    counts.config_file_count += present(paths.envFile);
+    counts.relay_token_file_count += present(paths.tokenFile);
+    counts.saved_session_count += present(join(paths.stateDir, 'session.json'));
+    counts.session_alert_file_count += present(paths.sessionAlertFile);
+  }
+  return counts;
+}
+
+function configuredRelay(paths) {
+  const cfg = readNonSecretEnvFile(paths.envFile);
+  const port = Number(cfg.PORT || paths.defaultPort);
+  return { cfg, port, url: cfg.RELAY_URL || 'http://127.0.0.1:' + port };
+}
+
+// These are repeated port references in saved configuration, not a socket or login probe.
+export function bindingPortConflicts(repoDir) {
+  const loopback = new Set(['127.0.0.1', 'localhost', 'localhost.', '[::1]']);
+  const ports = new Map();
+  for (const name of bindingNames(repoDir)) {
+    const { url } = configuredRelay(resolveBindingPaths({ repoDir, binding: name }));
+    let endpoint;
+    try { endpoint = new URL(url); } catch { continue; }
+    if (!loopback.has(endpoint.hostname) || !['http:', 'https:'].includes(endpoint.protocol)) continue;
+    const port = Number(endpoint.port || (endpoint.protocol === 'https:' ? 443 : 80));
+    if (!ports.has(port)) ports.set(port, []);
+    ports.get(port).push(name);
+  }
+  return [...ports].filter(([, names]) => names.length > 1).sort(([a], [b]) => a - b)
+    .map(([port, bindings]) => ({ port, bindings }));
+}
+
+// List all configured bindings without exposing any tokens or secrets.
+export function listBindings(repoDir) {
+  return bindingNames(repoDir).map((name) => {
+    const paths = resolveBindingPaths({ repoDir, binding: name });
+    const { cfg, port, url } = configuredRelay(paths);
     const hasSession = existsSync(join(paths.stateDir, 'session.json'));
     const hasToken = existsSync(paths.tokenFile);
     const alertActive = existsSync(paths.sessionAlertFile);
     return {
       binding: name,
       legacy_layout: paths.legacy,
-      port: Number(cfg.PORT || paths.defaultPort),
-      relay_url: cfg.RELAY_URL || `http://127.0.0.1:${Number(cfg.PORT || paths.defaultPort)}`,
+      port,
+      relay_url: url,
       adapter: cfg.ADAPTER || '(unconfigured)',
       whitelist: cfg.ALLOWED_USER_IDS || '(owner-only)',
       has_relay_token: hasToken,

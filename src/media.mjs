@@ -14,8 +14,8 @@
 //   - Voice sending is strictly forbidden (iLink accepts call but drops silently on phone).
 
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { basename } from 'node:path';
+import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
+import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import { writeFileAtomic } from './fs-utils.mjs';
 
 export const ITEM_TYPE = Object.freeze({
@@ -121,11 +121,18 @@ export function parseAesKey(input) {
 function isAllowedWeixinUrl(rawUrl, allowAnyHost = false) {
   try {
     const u = new URL(rawUrl);
+    if (u.username || u.password || u.hash) return false;
     if (allowAnyHost) return u.protocol === 'https:' || u.protocol === 'http:';
     return u.protocol === 'https:' && (u.hostname === 'weixin.qq.com' || u.hostname.endsWith('.weixin.qq.com'));
   } catch {
     return false;
   }
+}
+
+function cdnRedirectError(response) {
+  if (!response.redirected && !(response.status >= 300 && response.status < 400)) return null;
+  void response.body?.cancel?.().catch(() => {});
+  return new Error('cdn_redirect_refused');
 }
 
 export function resolveCdnUploadUrl({
@@ -166,6 +173,18 @@ export function mediaTypeForKind(kind) {
   if (normalized === 'video') return UPLOAD_MEDIA_TYPE.VIDEO;
   if (normalized === 'file') return UPLOAD_MEDIA_TYPE.FILE;
   throw new Error(`unsupported_media_kind:${kind}`);
+}
+
+export function previewLocalMedia(kind, filePath) {
+  mediaTypeForKind(kind);
+  const normalized = String(kind).toLowerCase();
+  let metadata;
+  try { metadata = statSync(filePath); } catch { throw new Error('media_source_unavailable:' + normalized); }
+  if (!metadata.isFile()) throw new Error('media_source_not_file:' + normalized);
+  if (metadata.size === 0) throw new Error('empty_media_payload');
+  const limit = MEDIA_LIMITS[normalized];
+  if (metadata.size > limit) throw new Error('media_too_large:' + normalized + ':' + metadata.size + '>' + limit);
+  return { kind: normalized, bytes: metadata.size };
 }
 
 export function buildMediaItem({ kind, encryptQueryParam, aeskeyHex, rawsize, filesize, rawfilemd5, fileName, playLength }) {
@@ -213,10 +232,76 @@ export function buildMediaItem({ kind, encryptQueryParam, aeskeyHex, rawsize, fi
   throw new Error(`unsupported_media_kind:${kind}`);
 }
 
+function webhookSourcePath(root, name) {
+  function within(path) {
+    const rest = relative(root, path);
+    return rest && !isAbsolute(rest) && rest !== '..' && !rest.startsWith('..' + sep);
+  }
+  try {
+    const selected = resolve(root, name);
+    if (within(selected)) {
+      const actual = realpathSync(selected);
+      if (within(actual)) return actual;
+    }
+  } catch { /* a path we cannot verify must not be opened for upload */ }
+  throw new Error('webhook_output_refused');
+}
+
+export function verifyWebhookOutputFiles(sourceRoot, files) {
+  if (!sourceRoot) throw new Error('webhook_output_refused');
+  try {
+    const seen = new Set();
+    for (const name of files) {
+      const file = lstatSync(webhookSourcePath(sourceRoot, name), { bigint: true });
+      const identity = String(file.dev) + ':' + String(file.ino);
+      if (!file.isFile() || !file.ino || file.size <= 0n || file.size > BigInt(MEDIA_LIMITS.file) || seen.has(identity)) {
+        throw new Error('unsupported source');
+      }
+      seen.add(identity);
+    }
+  } catch { throw new Error('webhook_output_refused'); }
+}
+
+function readUploadSource(filePath, kind, limit, sourceRoot) {
+  const selected = sourceRoot ? webhookSourcePath(sourceRoot, filePath) : filePath;
+  let fd;
+  try { fd = openSync(selected, 'r'); }
+  catch (error) { if (sourceRoot) throw new Error('webhook_output_refused'); throw error; }
+  try {
+    if (sourceRoot) {
+      try {
+        const opened = fstatSync(fd, { bigint: true });
+        const named = lstatSync(webhookSourcePath(sourceRoot, selected), { bigint: true });
+        if (!opened.ino || !named.isFile() || named.ino !== opened.ino || named.dev !== opened.dev) throw new Error('source changed');
+      } catch { throw new Error('webhook_output_refused'); }
+    }
+    const original = fstatSync(fd);
+    if (!original.isFile()) throw new Error('media_source_not_file');
+    if (original.size > limit) {
+      throw new Error('media_too_large:' + kind + ':' + original.size + '>' + limit);
+    }
+    const data = Buffer.allocUnsafe(original.size);
+    let offset = 0;
+    while (offset < data.length) {
+      const bytes = readSync(fd, data, offset, data.length - offset, offset);
+      if (bytes === 0) throw new Error('media_source_changed');
+      offset += bytes;
+    }
+    const after = fstatSync(fd);
+    if (after.size !== original.size || after.mtimeMs !== original.mtimeMs || after.ctimeMs !== original.ctimeMs) {
+      throw new Error('media_source_changed');
+    }
+    return data;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export async function uploadMedia({
   kind,
   buffer,
   filePath,
+  sourceRoot,
   fileName,
   toUserId,
   playLength,
@@ -235,12 +320,12 @@ export async function uploadMedia({
   if (!toUserId || typeof toUserId !== 'string') throw new Error('missing_to_user_id');
   if (typeof requestUploadUrl !== 'function') throw new Error('missing_request_upload_url');
 
+  const limit = MEDIA_LIMITS[normalizedKind];
   const rawBuf = buffer != null
     ? (Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer))
-    : (filePath ? readFileSync(filePath) : null);
+    : (filePath ? readUploadSource(filePath, normalizedKind, limit, sourceRoot) : null);
 
   if (!rawBuf || rawBuf.length === 0) throw new Error('empty_media_payload');
-  const limit = MEDIA_LIMITS[normalizedKind];
   if (rawBuf.length > limit) {
     throw new Error(`media_too_large:${normalizedKind}:${rawBuf.length}>${limit}`);
   }
@@ -290,8 +375,11 @@ export async function uploadMedia({
         method: 'POST',
         headers: { 'content-type': 'application/octet-stream' },
         body: cipherBuf,
+        redirect: 'manual',
         ...(ctrl ? { signal: ctrl.signal } : {}),
       });
+      const redirectError = cdnRedirectError(res);
+      if (redirectError) { lastErr = redirectError; break; }
       if (res.status === 200) {
         const headerVal = res.headers?.get?.('x-encrypted-param') || '';
         if (headerVal) {
@@ -380,10 +468,49 @@ export function extractMediaRefs(itemList) {
   return refs;
 }
 
-function parseContentRangeTotal(headerVal) {
+async function readMediaBody(response, maxBytes, offset = 0) {
+  const tooLarge = (bytes) => new Error(`media_download_too_large:${offset + bytes}>${maxBytes}`);
+  const reader = response.body?.getReader?.();
+  if (!reader) {
+    const data = Buffer.from(await response.arrayBuffer());
+    if (offset + data.length > maxBytes) throw tooLarge(data.length);
+    return data;
+  }
+  let bytes = 0;
+  let complete = false;
+  const parts = [];
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        complete = true;
+        break;
+      }
+      bytes += value.byteLength;
+      if (offset + bytes > maxBytes) throw tooLarge(bytes);
+      parts.push(Buffer.from(value));
+    }
+  } finally {
+    if (!complete) void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  return parts.length === 1 ? parts[0] : Buffer.concat(parts, bytes);
+}
+
+function strongEntityTag(value) {
+  return typeof value === 'string' && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(value) ? value : null;
+}
+
+function parseContentRange(headerVal) {
   if (typeof headerVal !== 'string') return null;
-  const match = headerVal.match(/bytes\s+\d+-\d+\/(\d+)/i);
-  return match ? Number(match[1]) : null;
+  const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(headerVal);
+  if (!match) return null;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  const total = match[3] === '*' ? null : Number(match[3]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end
+      || (total !== null && (!Number.isSafeInteger(total) || total <= end))) return null;
+  return { start, end, total };
 }
 
 // Download encrypted media from CDN with HTTP Range resume and exponential backoff,
@@ -415,34 +542,48 @@ export async function downloadMedia({
   const chunks = [];
   let downloaded = 0;
   let expectedTotal = null;
+  let partialTag = null;
   let complete = false;
   let lastErr = null;
+  function resetPartial() {
+    chunks.length = 0;
+    downloaded = 0;
+    expectedTotal = null;
+    partialTag = null;
+  }
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const ctrl = timeoutMs > 0 ? new AbortController() : null;
     const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
     try {
       const headers = {};
-      if (downloaded > 0) headers.Range = `bytes=${downloaded}-`;
+      if (downloaded > 0) {
+        headers.Range = `bytes=${downloaded}-`;
+        if (partialTag !== null) headers['If-Range'] = partialTag;
+      }
       const res = await fetchImpl(url, {
         method: 'GET',
         headers,
+        redirect: 'manual',
         ...(ctrl ? { signal: ctrl.signal } : {}),
       });
+      const redirectError = cdnRedirectError(res);
+      if (redirectError) { lastErr = redirectError; break; }
+      const advertisedTag = res.headers?.get?.('etag') ?? null;
+      const currentTag = strongEntityTag(advertisedTag);
       if (res.status === 200) {
         const cl = res.headers?.get?.('content-length');
         const parsedCl = cl != null && cl !== '' ? Number(cl) : null;
         if (parsedCl != null && Number.isFinite(parsedCl) && parsedCl > effectiveMaxBytes) {
+          void res.body?.cancel().catch(() => {});
           throw new Error(`media_download_too_large:${parsedCl}>${effectiveMaxBytes}`);
         }
         // Full response (either first attempt or server ignored Range)
-        const buf = Buffer.from(await res.arrayBuffer());
-        if (buf.length > effectiveMaxBytes) {
-          throw new Error(`media_download_too_large:${buf.length}>${effectiveMaxBytes}`);
-        }
+        const buf = await readMediaBody(res, effectiveMaxBytes);
         chunks.length = 0;
         chunks.push(buf);
         downloaded = buf.length;
+        partialTag = currentTag;
         expectedTotal = (parsedCl != null && Number.isFinite(parsedCl) && parsedCl > 0) ? parsedCl : buf.length;
         if (downloaded >= expectedTotal) {
           complete = true;
@@ -450,27 +591,44 @@ export async function downloadMedia({
         }
         lastErr = new Error(`truncated_download:${downloaded}/${expectedTotal}`);
       } else if (res.status === 206) {
-        const total = parseContentRangeTotal(res.headers?.get?.('content-range'));
-        if (total != null && total > effectiveMaxBytes) {
-          throw new Error(`media_download_too_large:${total}>${effectiveMaxBytes}`);
+        const range = parseContentRange(res.headers?.get?.('content-range'));
+        const total = range?.total ?? expectedTotal;
+        // RFC 9110 §14.4: unusable ranges must not be combined with stored bytes.
+        if (!range || range.start !== downloaded || (total !== null && range.end >= total)
+            || (expectedTotal !== null && range.total !== null && expectedTotal !== range.total)) {
+          void res.body?.cancel().catch(() => {});
+          resetPartial();
+          throw new Error('cdn_download_invalid_range');
         }
-        const buf = Buffer.from(await res.arrayBuffer());
-        if (downloaded + buf.length > effectiveMaxBytes) {
-          throw new Error(`media_download_too_large:${downloaded + buf.length}>${effectiveMaxBytes}`);
+        if (range.end >= effectiveMaxBytes || (total !== null && total > effectiveMaxBytes)) {
+          void res.body?.cancel().catch(() => {});
+          throw new Error(`media_download_too_large:${total ?? range.end + 1}>${effectiveMaxBytes}`);
+        }
+        // RFC 9110 13.1.5: with If-Range a conforming 206 is the same
+        // representation, even if the response omits its ETag. Do not join
+        // chunks when an explicit validator contradicts the earlier prefix.
+        if (downloaded > 0 && advertisedTag !== null && currentTag !== partialTag) {
+          void res.body?.cancel().catch(() => {});
+          resetPartial();
+          throw new Error('cdn_download_version_changed');
+        }
+        if (downloaded === 0) partialTag = currentTag;
+        const buf = await readMediaBody(res, effectiveMaxBytes, downloaded);
+        if (buf.length !== range.end - range.start + 1) {
+          resetPartial();
+          throw new Error('cdn_download_invalid_range');
         }
         chunks.push(buf);
         downloaded += buf.length;
-        if (total != null) expectedTotal = total;
-        if (expectedTotal != null && downloaded >= expectedTotal) {
+        expectedTotal = total;
+        if (expectedTotal !== null && downloaded === expectedTotal) {
           complete = true;
           break;
         }
         lastErr = new Error(`partial_download:${downloaded}/${expectedTotal ?? '?'}`);
       } else if (res.status === 416) {
         // Range not satisfiable: reset offset and retry full download from byte 0.
-        chunks.length = 0;
-        downloaded = 0;
-        expectedTotal = null;
+        resetPartial();
         lastErr = new Error('cdn_download_http_416');
       } else {
         lastErr = new Error(`cdn_download_http_${res.status}`);
