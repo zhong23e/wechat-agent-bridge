@@ -8,43 +8,19 @@
 
 **Message your AI assistant from WeChat on your phone and get the reply in the same chat.** Scan a QR code to bind the WeChat bot, then connect your assistant through files, a webhook, Muse, or MCP.
 
-[Quick start](#quick-start) · [Architecture](#architecture) · [Three measured routes](#three-measured-routes) · [FAQ](#faq) · [Changelog](CHANGELOG.md)
+[Quick Start](#quick-start--快速开始) · [Architecture](#architecture) · [Three measured routes](#three-measured-routes) · [FAQ](#faq) · [Changelog](CHANGELOG.md)
 
-<a href="docs/assets/agent-bridge-overview.png"><img src="docs/assets/agent-bridge-overview.png" alt="Architecture diagram: WeChat and your existing AI agent communicate through the open-source bridge" width="760"></a>
+## Quick Start / 快速开始
 
-## Features
+Don’t want to run the setup commands yourself? Copy the prompt below and send it to your AI coding agent (Claude Code, Cursor, Codex, etc.). It will grab the release, run the checks, and launch the setup wizard for you—then pause when the QR code shows up so you can scan it on your phone and send a test message.
 
-| Feature | How it works |
-| --- | --- |
-| **QR login with no public port** | Uses WeChat iLink (ClawBot). The local relay listens only on `127.0.0.1` and reaches WeChat over outbound HTTPS. |
-| **Bring your own assistant** | File inbox and outbox, a webhook with optional HMAC signing, Muse compatibility mode, or stdio MCP. |
-| **Two-way media and chat features** | Text, images, files, and short videos, with typing indicators, restored quotes, and long-reply splitting. Voice is inbound only; upstream transcripts are kept when available. |
-| **Burst merging and send confirmation** | Sliding merge window, short polling before dispatch, and a final check before sending. A send requires both a successful HTTP response and a valid `message_id`. Inspect failed deliveries locally. Uncertain or partially delivered replies are held rather than replayed. |
-| **Owner-only by default, isolated accounts** | Messages outside the allowlist never reach the assistant. Each binding keeps its own session, allowlist, and local data. |
-| **Lightweight runtime** | Node.js ≥18 on Windows, macOS, and Linux, with zero third-party npm runtime dependencies. |
+懒得自己敲命令？把下面这句英文直接复制发给你的 AI 助手（Claude Code、Cursor、Codex 之类的都行），它就会帮你把代码拉下来、跑完检查并启动安装。等屏幕出二维码了，你拿出手机扫一下、发句测试消息，就算配好了。
 
-## What’s new in v2.1
-
-- **One-time reminders without a model lock-in.** A trusted Agent prepares the exact message ahead of time and confirms registration through its normal reply. The local runner sends the stored message at the scheduled time using the verified owner chat; no model runs at delivery.
-- **Quiet File Agent admission.** There is no automatic acceptance text. Typing indicators, task IDs in the local journal, explicit task commands and final replies remain.
-- **Safer deliveries and easier setup.** Separate, confirmed attachment receipts, no automatic retry when delivery is uncertain, read-only diagnostics and an offline demo catalog with per-scenario results.
-- **Verification:** 530 offline tests and preflight passed for v2.1; no live WeChat or model test was performed for these changes.
-
-New file-mode requests get a local task ID without an automatic chat reply. In the original private chat, the owner can list up to five recent task IDs and recorded statuses with `/tasks`. Use `/tasks active` for unfinished work with a short time-since-acceptance label, `/tasks attention` for failures, expiry or uncertain results, `/tasks done` for confirmed deliveries, and `/status F-...` for one task. Add a page number to browse older visible receipts, for example `/tasks 2` or `/tasks attention 2`. Pages reflect the current journal and can shift when new tasks arrive. Task details show time since acceptance while work is active, or time from acceptance to the upstream confirmation once complete. That is not model-only latency or a read receipt. Known delivery problems add a short next step without exposing the original error or suggesting a resend when delivery is uncertain. The bridge can continue looking for a completed reply in the background, even when no new message arrives. Attachment delivery uses the original private chat. If WeChat does not confirm a submitted send, the bridge keeps the output and does not resend automatically.
-
-**Real-device check:** One new test request returned a single 20-byte text attachment automatically in WeChat. The file contents, `/status`, and a slow task were not checked in that run. This is separate from the three route timings below.
-
-<a href="docs/assets/real-wechat-demo.png"><img src="docs/assets/real-wechat-demo.png" alt="WeChat screenshots: Muse replied to a greeting; a separate request automatically returned one 20-byte text file" width="650"></a>
-
-**Upgrading or rolling back?** Follow the [upgrade and rollback guide](docs/upgrade.md#english) to preserve your binding, login, and delivery state. No new QR scan is needed while the session is valid.
-
-## Quick start
+```text
+Get the stable release from https://github.com/zhong23e/wechat-agent-bridge, read AGENTS.md, and use the adapter table below to choose and name the route for my existing Agent (File, Webhook, Muse, or MCP); from the folder with package.json, run npm run preflight and npm run demo before starting npm run setup, then pause for me to scan, confirm, and send the test message in WeChat myself; if there is no reply, use npm run doctor with the selected binding and tell me whether the relay, login, or Agent is the next thing to check.
+```
 
 > **ChatGPT Dot cloud computer (tested December 17, 2026): not currently supported for live WeChat use.** The project can be installed and the local relay starts, but the cloud computer’s network blocks WeChat’s iLink sign-in endpoint (`ilinkai.weixin.qq.com`, HTTP 403). The setup wizard cannot obtain a QR code, so WeChat sign-in and messaging cannot be completed in that environment.
-
-**Using an agent to set up? Copy this prompt:**
-
-> Get the stable release from https://github.com/zhong23e/wechat-agent-bridge, read AGENTS.md, and use the adapter table below to choose and name the route for my existing Agent (File, Webhook, Muse, or MCP); from the folder with package.json, run npm run preflight and npm run demo before starting npm run setup, then pause for me to scan, confirm, and send the test message in WeChat myself; if there is no reply, use npm run doctor with the selected binding and tell me whether the relay, login, or Agent is the next thing to check.
 
 **Prerequisite:** Install [Node.js 24 LTS](https://nodejs.org/) and check `node -v`. The CLI’s minimum is Node.js 18, but use a maintained LTS for a new installation. There are no npm runtime dependencies to install.
 
@@ -111,6 +87,8 @@ Look for `relay_up: true` and `logged_in: true`. Then send `Reply with bridge-ok
 
 ## Architecture
 
+<a href="docs/assets/agent-bridge-overview.png"><img src="docs/assets/agent-bridge-overview.png" alt="Architecture diagram: WeChat and your existing AI agent communicate through the open-source bridge" width="760"></a>
+
 ```text
 WeChat mobile / ClawBot
         ↕  iLink HTTPS long polling · CDN media
@@ -130,6 +108,17 @@ For messages with several attachments, the bridge can opt into `MEDIA_DOWNLOAD_C
 For example, `DOWNLOAD_MEDIA=false` or `DOWNLOAD_MEDIA=0` disables fetching incoming attachments. Supported on/off settings accept 0/1 or true/false; invalid values stop startup.
 
 Set `QUOTE_CACHE_DAYS=0` to skip reading/writing the local quote cache without deleting existing history. Provider inline quotes still work. Values 1–30 limit cache retention, with 30 the default.
+
+## Features
+
+| Feature | How it works |
+| --- | --- |
+| **QR login with no public port** | Uses WeChat iLink (ClawBot). The local relay listens only on `127.0.0.1` and reaches WeChat over outbound HTTPS. |
+| **Bring your own assistant** | File inbox and outbox, a webhook with optional HMAC signing, Muse compatibility mode, or stdio MCP. |
+| **Two-way media and chat features** | Text, images, files, and short videos, with typing indicators, restored quotes, and long-reply splitting. Voice is inbound only; upstream transcripts are kept when available. |
+| **Burst merging and send confirmation** | Sliding merge window, short polling before dispatch, and a final check before sending. A send requires both a successful HTTP response and a valid `message_id`. Inspect failed deliveries locally. Uncertain or partially delivered replies are held rather than replayed. |
+| **Owner-only by default, isolated accounts** | Messages outside the allowlist never reach the assistant. Each binding keeps its own session, allowlist, and local data. |
+| **Lightweight runtime** | Node.js ≥18 on Windows, macOS, and Linux, with zero third-party npm runtime dependencies. |
 
 ## Three measured routes
 
@@ -283,6 +272,21 @@ Several selected attachments, or an attachment plus a caption, are submitted one
 | `npm test` | Run the offline automated tests without a WeChat login or API key. |
 
 Before binding a live account, follow the [real-device checklist](docs/real-device-checklist.md). See [AGENTS.md](AGENTS.md), the [Muse hook and probe guide](docs/muse-wake.md), and the [changelog](CHANGELOG.md) for setup and implementation details.
+
+## What’s new in v2.1
+
+- **One-time reminders without a model lock-in.** A trusted Agent prepares the exact message ahead of time and confirms registration through its normal reply. The local runner sends the stored message at the scheduled time using the verified owner chat; no model runs at delivery.
+- **Quiet File Agent admission.** There is no automatic acceptance text. Typing indicators, task IDs in the local journal, explicit task commands and final replies remain.
+- **Safer deliveries and easier setup.** Separate, confirmed attachment receipts, no automatic retry when delivery is uncertain, read-only diagnostics and an offline demo catalog with per-scenario results.
+- **Verification:** 530 offline tests and preflight passed for v2.1; no live WeChat or model test was performed for these changes.
+
+New file-mode requests get a local task ID without an automatic chat reply. In the original private chat, the owner can list up to five recent task IDs and recorded statuses with `/tasks`. Use `/tasks active` for unfinished work with a short time-since-acceptance label, `/tasks attention` for failures, expiry or uncertain results, `/tasks done` for confirmed deliveries, and `/status F-...` for one task. Add a page number to browse older visible receipts, for example `/tasks 2` or `/tasks attention 2`. Pages reflect the current journal and can shift when new tasks arrive. Task details show time since acceptance while work is active, or time from acceptance to the upstream confirmation once complete. That is not model-only latency or a read receipt. Known delivery problems add a short next step without exposing the original error or suggesting a resend when delivery is uncertain. The bridge can continue looking for a completed reply in the background, even when no new message arrives. Attachment delivery uses the original private chat. If WeChat does not confirm a submitted send, the bridge keeps the output and does not resend automatically.
+
+**Real-device check:** One new test request returned a single 20-byte text attachment automatically in WeChat. The file contents, `/status`, and a slow task were not checked in that run. This is separate from the three route timings below.
+
+<a href="docs/assets/real-wechat-demo.png"><img src="docs/assets/real-wechat-demo.png" alt="WeChat screenshots: Muse replied to a greeting; a separate request automatically returned one 20-byte text file" width="650"></a>
+
+**Upgrading or rolling back?** Follow the [upgrade and rollback guide](docs/upgrade.md#english) to preserve your binding, login, and delivery state. No new QR scan is needed while the session is valid.
 
 ## Contributing and support
 

@@ -8,43 +8,17 @@
 
 **用手机微信给你的 AI 助手发消息，直接在同一个聊天窗口收回复。** 微信扫码只负责绑定机器人，文件、Webhook、Muse 或 MCP 负责接收和处理消息。
 
-[快速开始](#快速开始) · [架构](#架构) · [三条实测路线](#三条实测路线) · [FAQ](#faq) · [改动记录](CHANGELOG.md)
+[快速开始](#快速开始--quick-start) · [架构](#架构) · [三条实测路线](#三条实测路线) · [FAQ](#faq) · [改动记录](CHANGELOG.md)
 
-<a href="docs/assets/agent-bridge-overview.png"><img src="docs/assets/agent-bridge-overview.png" alt="架构示意：微信与现有 AI Agent 通过开源桥双向通信" width="760"></a>
+## 快速开始 / Quick Start
 
-## 特性
+懒得自己敲命令？把下面这句英文直接复制发给你的 AI 助手（Claude Code、Cursor、Codex 之类的都行），它就会帮你把代码拉下来、跑完检查并启动安装。等屏幕出二维码了，你拿出手机扫一下、发句测试消息，就算配好了。
 
-| 能力 | 实现 |
-| --- | --- |
-| **扫码登录，无需公网端口** | 走微信 iLink（ClawBot）通道；本机中转只监听 `127.0.0.1`，通过出站 HTTPS 收发。 |
-| **接入自己的助手** | 文件收发、带可选 HMAC 签名的 Webhook、Muse 兼容模式或 stdio MCP。 |
-| **双向媒体与聊天体验** | 文本、图片、文件与短视频；支持正在输入、引用还原、长回复分段。语音仅支持入站，保留上游可用的转写。 |
-| **连发合并与发送确认** | 滑动合并窗口、派发前短轮询、发送前复查；HTTP 响应成功且收到有效 `message_id` 才记成功，失败可本地排查；未确认或只发出部分的回复保留记录，不重投。 |
-| **默认仅主人，多账号隔离** | 非白名单消息不会交给助手处理；不同绑定隔离会话、白名单和本地数据。 |
-| **轻量运行** | Node.js ≥18，支持 Windows、macOS、Linux，无第三方 npm 运行时依赖。 |
-
-## v2.1 新变化
-
-- **一次性提醒不绑定 AI 厂商。** 可信助手登记时先写好实际提醒文案，用原任务回件确认登记；同机进程到点只向已验证的主人私聊发保存好的文案，不再唤醒模型。
-- **接单不刷屏。** 文件任务不自动发送接单文字，保留正在输入、本地任务号、主动查询和最终回复。
-- **回传和安装更易核验。** 附件独立确认，投递未知不自动重发；支持只读诊断和可输出逐项结果的离线场景清单。
-- **验证情况：** v2.1 的 530 项离线测试和预检已通过；新改动未做微信真机或真实模型测试。
-
-文件模式收到新任务时会在本地分配任务号，不主动发送接单文字。主人在原私聊发 `/tasks` 可看最近五个任务号及账本状态；`/tasks active` 只看待处理并显示每条接单至今的用时，`/tasks attention` 只看失败、过期或结果不明，`/tasks done` 只看微信上游已确认回传的任务，`/tasks 2` 或 `/tasks attention 2` 可翻页查更早的任务（新任务可能改变页次）；`/status F-任务号` 查详情：未完成会显示接单至今的用时，已完成则固定到微信上游确认；这不是纯模型用时，也不表示手机已读。已知失败会提示先查哪里，不回显原始报错；结果不明确时仍先核对，不建议直接重发。即使微信没有新消息，桥也会继续在后台等完整回件。附件只发回原私聊；提交后如果没有收到微信上游确认，桥会保留产物，不自动补发。
-
-**真机验证：** 一次新任务在微信里自动回传了一份 20 字节的文本附件。这次未核对文件内容、`/status` 或慢任务。下方三条路线的测速与这次文件验收独立。
-
-<a href="docs/assets/real-wechat-demo.png"><img src="docs/assets/real-wechat-demo.png" alt="微信实拍：Muse 回复问候，另一个请求自动回传了一份 20 字节的文本文件" width="650"></a>
-
-**升级或回滚？** 按[升级与回滚](docs/upgrade.md#简体中文)保留绑定、登录和任务状态。会话仍有效就不用重新扫码。
-
-## 快速开始
+```text
+Get the stable release from https://github.com/zhong23e/wechat-agent-bridge, read AGENTS.md, and use the adapter table below to choose and name the route for my existing Agent (File, Webhook, Muse, or MCP); from the folder with package.json, run npm run preflight and npm run demo before starting npm run setup, then pause for me to scan, confirm, and send the test message in WeChat myself; if there is no reply, use npm run doctor with the selected binding and tell me whether the relay, login, or Agent is the next thing to check.
+```
 
 > **ChatGPT Dot 云电脑（2026 年 12 月 17 日实测）：目前无法正常使用微信收发。** 项目可以安装，本机中转也能启动，但云电脑的网络拦截了微信 iLink 登录接口（`ilinkai.weixin.qq.com`，HTTP 403），安装向导无法取得登录二维码，因此无法在该环境完成微信登录或收发消息。
-
-**让 Agent 帮你安装？复制这句话：**
-
-> 请从 https://github.com/zhong23e/wechat-agent-bridge 获取稳定版，先读 AGENTS.md，对照下方适配器表选出适合我现有 Agent 的接入方式（File、Webhook、Muse 或 MCP）并告诉我；从含 package.json 的目录先运行 npm run preflight 和 npm run demo，再运行 npm run setup，准备好二维码后停下来，由我亲自在微信扫码、确认并发送测试消息；如果没回包，请用 npm run doctor 检查所选绑定，告诉我下一步该查中转、登录还是 Agent。
 
 **准备：** 安装 [Node.js 24 LTS](https://nodejs.org/)，用 `node -v` 检查。CLI 最低接受 Node.js 18，但新装请用仍受维护的 LTS。不需要安装第三方 npm 运行时依赖。
 
@@ -111,6 +85,8 @@ npm run health
 
 ## 架构
 
+<a href="docs/assets/agent-bridge-overview.png"><img src="docs/assets/agent-bridge-overview.png" alt="架构示意：微信与现有 AI Agent 通过开源桥双向通信" width="760"></a>
+
 ```text
 手机微信 / ClawBot
         ↕  iLink HTTPS 长轮询 · CDN 媒体
@@ -130,6 +106,17 @@ npm run health
 例如 `DOWNLOAD_MEDIA=false` 与 `DOWNLOAD_MEDIA=0` 都会关闭入站附件下载。相关开关支持 0/1 或 true/false，拼错会在启动时提示。
 
 当前绑定设置 `QUOTE_CACHE_DAYS=0` 可关闭本地引用缓存读写，不删除原有历史；微信消息内附带的引用仍可用。1–30 天可选，默认 30 天。
+
+## 特性
+
+| 能力 | 实现 |
+| --- | --- |
+| **扫码登录，无需公网端口** | 走微信 iLink（ClawBot）通道；本机中转只监听 `127.0.0.1`，通过出站 HTTPS 收发。 |
+| **接入自己的助手** | 文件收发、带可选 HMAC 签名的 Webhook、Muse 兼容模式或 stdio MCP。 |
+| **双向媒体与聊天体验** | 文本、图片、文件与短视频；支持正在输入、引用还原、长回复分段。语音仅支持入站，保留上游可用的转写。 |
+| **连发合并与发送确认** | 滑动合并窗口、派发前短轮询、发送前复查；HTTP 响应成功且收到有效 `message_id` 才记成功，失败可本地排查；未确认或只发出部分的回复保留记录，不重投。 |
+| **默认仅主人，多账号隔离** | 非白名单消息不会交给助手处理；不同绑定隔离会话、白名单和本地数据。 |
+| **轻量运行** | Node.js ≥18，支持 Windows、macOS、Linux，无第三方 npm 运行时依赖。 |
 
 ## 三条实测路线
 
@@ -283,6 +270,21 @@ npm run send-media -- --image ./pic.png --text "刚导出的图" --push
 | `npm test` | 运行离线自动化测试，无需微信登录或 API 密钥。 |
 
 首次接入真实账号前，按[真机清单](docs/real-device-checklist.md)逐项检查。更多接入细节见 [AGENTS.md](AGENTS.md)、[Muse 唤醒及探针](docs/muse-wake.md)和[改动记录](CHANGELOG.md)。
+
+## v2.1 新变化
+
+- **一次性提醒不绑定 AI 厂商。** 可信助手登记时先写好实际提醒文案，用原任务回件确认登记；同机进程到点只向已验证的主人私聊发保存好的文案，不再唤醒模型。
+- **接单不刷屏。** 文件任务不自动发送接单文字，保留正在输入、本地任务号、主动查询和最终回复。
+- **回传和安装更易核验。** 附件独立确认，投递未知不自动重发；支持只读诊断和可输出逐项结果的离线场景清单。
+- **验证情况：** v2.1 的 530 项离线测试和预检已通过；新改动未做微信真机或真实模型测试。
+
+文件模式收到新任务时会在本地分配任务号，不主动发送接单文字。主人在原私聊发 `/tasks` 可看最近五个任务号及账本状态；`/tasks active` 只看待处理并显示每条接单至今的用时，`/tasks attention` 只看失败、过期或结果不明，`/tasks done` 只看微信上游已确认回传的任务，`/tasks 2` 或 `/tasks attention 2` 可翻页查更早的任务（新任务可能改变页次）；`/status F-任务号` 查详情：未完成会显示接单至今的用时，已完成则固定到微信上游确认；这不是纯模型用时，也不表示手机已读。已知失败会提示先查哪里，不回显原始报错；结果不明确时仍先核对，不建议直接重发。即使微信没有新消息，桥也会继续在后台等完整回件。附件只发回原私聊；提交后如果没有收到微信上游确认，桥会保留产物，不自动补发。
+
+**真机验证：** 一次新任务在微信里自动回传了一份 20 字节的文本附件。这次未核对文件内容、`/status` 或慢任务。下方三条路线的测速与这次文件验收独立。
+
+<a href="docs/assets/real-wechat-demo.png"><img src="docs/assets/real-wechat-demo.png" alt="微信实拍：Muse 回复问候，另一个请求自动回传了一份 20 字节的文本文件" width="650"></a>
+
+**升级或回滚？** 按[升级与回滚](docs/upgrade.md#简体中文)保留绑定、登录和任务状态。会话仍有效就不用重新扫码。
 
 ## 反馈与贡献
 
